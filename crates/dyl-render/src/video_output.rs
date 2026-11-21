@@ -186,6 +186,14 @@ pub trait VideoOutput: Send {
             "screenshot is not supported by this output".into(),
         ))
     }
+
+    /// 检查 Surface 是否因 GPU 设备移除/窗口销毁等丢失，并复位标志。
+    ///
+    /// 返回 `true` 表示 Surface 已不可用，引擎应将状态收敛到 `Lost` 并通知 Shell。
+    /// 默认实现返回 `false`（NullOutput / HostVideoOutput 不持有 GPU Surface）。
+    fn take_surface_lost(&mut self) -> bool {
+        false
+    }
 }
 
 /// 无 Surface 时的输出：丢帧，音频与主时钟照常前进。
@@ -265,6 +273,10 @@ impl OutputSlot {
         self.output
             .lock()
             .capture_screenshot(with_subtitle, with_danmaku)
+    }
+
+    pub fn take_surface_lost(&self) -> bool {
+        self.output.lock().take_surface_lost()
     }
 
     /// 换出新输出。返回的旧输出由调用方决定 `detach` 与 drop 时机。

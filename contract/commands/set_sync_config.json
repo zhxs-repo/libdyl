@@ -1,0 +1,13 @@
+{
+  "schema": 1,
+  "request_id": 121,
+  "op": "set_sync_config",
+  "config": {
+    "max_sync_threshold": 0.2,
+    "max_consecutive_drops": 10,
+    "max_drift_secs": 3.0,
+    "gate_max_age_ms": 500,
+    "gate_regression_tolerance": 0.05,
+    "gate_floor_slack": 1.0
+  }
+}

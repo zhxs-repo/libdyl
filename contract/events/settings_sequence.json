@@ -12,7 +12,15 @@
       "subtitle_delay_ms": 0,
       "audio_delay_ms": 0,
       "danmaku_visible": true,
-      "danmaku_opacity": 80
+      "danmaku_opacity": 80,
+      "sync_config": {
+        "max_sync_threshold": 0.1,
+        "max_consecutive_drops": 5,
+        "max_drift_secs": 2.0,
+        "gate_max_age_ms": 500,
+        "gate_regression_tolerance": 0.05,
+        "gate_floor_slack": 1.0
+      }
     }
   },
   {

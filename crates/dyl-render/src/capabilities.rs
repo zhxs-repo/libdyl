@@ -35,7 +35,7 @@ pub fn supported_surface_kinds() -> Vec<SurfaceKind> {
     match std::env::consts::OS {
         "windows" => vec![SurfaceKind::WindowsHwnd],
         "macos" => vec![SurfaceKind::MacosNsview],
-        "linux" => vec![SurfaceKind::X11Window],
+        "linux" => vec![SurfaceKind::X11Window, SurfaceKind::WaylandSurface],
         "android" => vec![SurfaceKind::AndroidNativeWindow],
         _ => vec![],
     }
@@ -90,15 +90,24 @@ mod tests {
     }
 
     #[test]
-    fn surface_kinds_is_exactly_one_per_supported_platform() {
+    fn surface_kinds_matches_platform_expectation() {
         let kinds = supported_surface_kinds();
-        if matches!(
-            std::env::consts::OS,
-            "windows" | "macos" | "linux" | "android"
-        ) {
-            assert_eq!(kinds.len(), 1, "每种平台只声明自己能创建的那一种句柄");
-        } else {
-            assert!(kinds.is_empty());
+        match std::env::consts::OS {
+            "windows" | "macos" | "android" => {
+                assert_eq!(
+                    kinds.len(),
+                    1,
+                    "桌面平台（除 Linux）和 Android 只声明一种句柄"
+                );
+            }
+            "linux" => {
+                assert_eq!(kinds.len(), 2, "Linux 声明 X11 和 Wayland 两种句柄");
+                assert!(kinds.contains(&SurfaceKind::X11Window));
+                assert!(kinds.contains(&SurfaceKind::WaylandSurface));
+            }
+            _ => {
+                assert!(kinds.is_empty());
+            }
         }
     }
 

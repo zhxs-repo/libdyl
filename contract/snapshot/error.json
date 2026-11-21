@@ -22,6 +22,14 @@
   "danmaku": { "loaded": true, "visible": false, "opacity": 80, "count": 1234, "source": "D:\\danmaku.xml" },
   "ab_loop": null,
   "chapters": [],
+  "sync_config": {
+    "max_sync_threshold": 0.1,
+    "max_consecutive_drops": 5,
+    "max_drift_secs": 2.0,
+    "gate_max_age_ms": 500,
+    "gate_regression_tolerance": 0.05,
+    "gate_floor_slack": 1.0
+  },
   "surface": { "status": "attached", "kind": "windows_hwnd", "width": 1280, "height": 720, "scale_factor": 1.5 },
   "stats": { "rendered_frames": 1080, "dropped_frames": 7 },
   "last_error": { "code": "decode", "code_num": -5, "message": "decode failed: invalid NAL unit" }

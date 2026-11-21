@@ -308,7 +308,13 @@ impl DanmakuEngine {
 
     /// 加载弹幕数据并执行布局 + prepare
     pub fn load_items(&self, items: Vec<DanmakuItem>) {
-        let engine = LayoutEngine::new(self.config.clone());
+        let mut engine = LayoutEngine::new(self.config.clone());
+        if let Some(font_data) = self.font_data.as_ref() {
+            let font_data = Arc::new(font_data.clone());
+            engine.set_text_measurer(Arc::new(move |text: &str, font_size: f32| {
+                crate::glyph_atlas::measure_text_with_font(&font_data, text, font_size)
+            }));
+        }
         let instances = engine.layout(&items);
 
         if !instances.is_empty() {
@@ -855,8 +861,20 @@ impl Overlay for DanmakuEngine {
                     items.len(),
                     font_scale
                 );
-                let (new_instances, new_prepared) =
-                    LayoutEngine::relayout(&items, canvas_w, canvas_h, &self.config);
+                let text_measurer: Option<crate::layout::TextMeasurer> =
+                    self.font_data.as_ref().map(|fd| {
+                        let fd = Arc::new(fd.clone());
+                        Arc::new(move |text: &str, fs: f32| {
+                            crate::glyph_atlas::measure_text_with_font(&fd, text, fs)
+                        }) as crate::layout::TextMeasurer
+                    });
+                let (new_instances, new_prepared) = LayoutEngine::relayout(
+                    &items,
+                    canvas_w,
+                    canvas_h,
+                    &self.config,
+                    text_measurer.as_ref(),
+                );
                 if font_changed {
                     // 只有字号真的变了，旧位图才不相容；atlas 保留 —— 同字号的字形仍可直接复用
                     self.rasterizer.clear_cache();

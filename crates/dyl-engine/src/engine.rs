@@ -15,7 +15,7 @@ use dyl_core::contract::{
     Command, CommandEnvelope, CommandOp, DanmakuSnapshot, DecodeBackend, DecodeMode,
     DecodeSnapshot, ErrorCode, Event, EventEnvelope, PlayerState, Snapshot, StatsSnapshot,
     SubtitleSnapshot, SurfaceAttached, SurfaceDescriptor, SurfaceDetached, SurfaceResized,
-    SurfaceStatus, TrackKind, SCHEMA_VERSION,
+    SurfaceStatus, SyncConfig, TrackKind, SCHEMA_VERSION,
 };
 use dyl_pipeline::{Pipeline, PipelineEventMsg};
 use dyl_render::{NullOutput, OutputSlot, OutputStats, OverlayClock, VideoOutput};
@@ -120,6 +120,7 @@ impl EngineShared {
             },
             ab_loop: None,
             chapters: Vec::new(),
+            sync_config: SyncConfig::default(),
             surface: SurfaceRuntime::default().snapshot(),
             stats: StatsSnapshot {
                 rendered_frames: 0,

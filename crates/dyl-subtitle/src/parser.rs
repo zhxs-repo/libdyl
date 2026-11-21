@@ -44,6 +44,7 @@ impl SubtitleParser for SrtParser {
             Ok(s) => s,
             Err(_) => return Vec::new(),
         };
+        let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
 
         let mut events = Vec::new();
         let mut blocks = text.split("\n\n").peekable();
@@ -72,7 +73,7 @@ impl SubtitleParser for SrtParser {
             };
 
             // 第 3 行及之后：字幕文本（可能多行）
-            let subtitle_text: String = lines[2..].join("\n");
+            let subtitle_text: String = strip_srt_html_tags(&lines[2..].join("\n"));
             if !subtitle_text.is_empty() {
                 events.push(SubtitleEvent {
                     start_time: start,
@@ -292,6 +293,7 @@ impl AssParser {
             Ok(s) => s,
             Err(_) => return AssDocument::default(),
         };
+        let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
 
         let mut doc = AssDocument::default();
         let mut section = Section::None;
@@ -377,6 +379,38 @@ impl SubtitleParser for AssParser {
             .map(|e| e.base)
             .collect()
     }
+}
+
+/// 剥离 SRT 文本中的 HTML 样式标签
+///
+/// SRT 的 HTML 子集非常有限：`<i>`/`<b>`/`<u>`/`<s>`/`<font>` 为样式标签（删除标签保留内容），
+/// `<br>` 为换行（替换为 `\n`），其余 `<...>` 安全删除。不引入 HTML 解析库。
+fn strip_srt_html_tags(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'<' && i + 1 < bytes.len() {
+            if let Some(rel) = bytes[i + 1..].iter().position(|&b| b == b'>') {
+                let tag_end = i + 1 + rel;
+                let tag = &text[i + 1..tag_end];
+                let lower = tag.to_lowercase();
+                if lower == "br" || lower == "br/" || lower == "br /" {
+                    out.push('\n');
+                }
+                i = tag_end + 1;
+                continue;
+            }
+        }
+        let next_lt = bytes[i..]
+            .iter()
+            .position(|&b| b == b'<')
+            .map(|p| i + p)
+            .unwrap_or(bytes.len());
+        out.push_str(&text[i..next_lt]);
+        i = next_lt;
+    }
+    out
 }
 
 /// `load_subtitle` 认的文件格式（按扩展名，规范 5.2 的 `features.subtitle_formats`）。
@@ -572,5 +606,62 @@ Dialogue: 0,0:00:01.00,0:00:05.00,Sparse,,0,0,0,,x
     #[test]
     fn embedded_dialogue_drops_empty_text() {
         assert!(parse_embedded_dialogue("0,0,Default,,0,0,0,,{\\pos(1,2)}", 0.0, 1.0).is_none());
+    }
+
+    #[test]
+    fn test_srt_bom_stripped() {
+        let bom = "\u{FEFF}";
+        let srt = format!("{bom}1\n00:00:01,000 --> 00:00:05,000\nHello\n");
+        let events = SrtParser::new().parse(srt.as_bytes());
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].text, "Hello");
+    }
+
+    #[test]
+    fn test_ass_bom_stripped() {
+        let bom = "\u{FEFF}";
+        let ass = format!("{bom}[Script Info]\nPlayResX: 1920\n");
+        let doc = AssParser::new().parse_document(ass.as_bytes());
+        assert_eq!(doc.play_res_x, 1920.0);
+    }
+
+    #[test]
+    fn test_srt_html_tags_stripped() {
+        let srt = "1\n00:00:01,000 --> 00:00:05,000\n<i>Italic</i> <b>Bold</b>\n";
+        let events = SrtParser::new().parse(srt.as_bytes());
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].text, "Italic Bold");
+    }
+
+    #[test]
+    fn test_srt_html_font_tag_stripped() {
+        let srt = "1\n00:00:01,000 --> 00:00:05,000\n<font color=\"#ff0000\">Red</font>\n";
+        let events = SrtParser::new().parse(srt.as_bytes());
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].text, "Red");
+    }
+
+    #[test]
+    fn test_srt_html_br_tag_replaced() {
+        let srt = "1\n00:00:01,000 --> 00:00:05,000\nLine 1<br>Line 2<br/>Line 3\n";
+        let events = SrtParser::new().parse(srt.as_bytes());
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].text, "Line 1\nLine 2\nLine 3");
+    }
+
+    #[test]
+    fn test_srt_html_nested_tags_stripped() {
+        let srt = "1\n00:00:01,000 --> 00:00:05,000\n<b><i>Bold Italic</i></b>\n";
+        let events = SrtParser::new().parse(srt.as_bytes());
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].text, "Bold Italic");
+    }
+
+    #[test]
+    fn test_srt_no_html_tags_unchanged() {
+        let srt = "1\n00:00:01,000 --> 00:00:05,000\nPlain text\n";
+        let events = SrtParser::new().parse(srt.as_bytes());
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].text, "Plain text");
     }
 }

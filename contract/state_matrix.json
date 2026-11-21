@@ -223,6 +223,16 @@
       "ended": { "status": "accepted", "to": "paused" },
       "stopped": { "status": "accepted", "to": "paused" },
       "error": { "status": "rejected" }
+    },
+    "set_sync_config": {
+      "idle": { "status": "accepted", "to": "same" },
+      "loading": { "status": "accepted", "to": "same" },
+      "ready": { "status": "accepted", "to": "same" },
+      "playing": { "status": "accepted", "to": "same" },
+      "paused": { "status": "accepted", "to": "same" },
+      "ended": { "status": "accepted", "to": "same" },
+      "stopped": { "status": "accepted", "to": "same" },
+      "error": { "status": "accepted", "to": "same" }
     }
   }
 }

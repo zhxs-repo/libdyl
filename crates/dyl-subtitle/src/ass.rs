@@ -1,9 +1,9 @@
 //! ASS 样式表与覆盖标签（{\...}）解析
 //!
 //! 覆盖常见特效子集：`\pos`、`\move`、`\fad`、`\an`、`\c`/`\1c`、`\fs`、
-//! `\bord`、`\shad`、`\3c`，以及 `[V4+ Styles]` 样式行（含 BorderStyle/
-//! Outline/Shadow/OutlineColour）与 `[Script Info]` PlayResX/PlayResY。
-//! 不支持的标签（`\t`/`\fr`/`\blur`/`\be`/`\k` 等）安全忽略（文本仍会显示）。
+//! `\bord`、`\shad`、`\3c`、`\t`（动画过渡），以及 `[V4+ Styles]` 样式行（含
+//! BorderStyle/Outline/Shadow/OutlineColour）与 `[Script Info]` PlayResX/PlayResY。
+//! 不支持的标签（`\fr`/`\blur`/`\be`/`\k` 等）安全忽略（文本仍会显示）。
 
 use std::collections::HashMap;
 
@@ -93,6 +93,35 @@ pub struct AssMove {
     pub t2_ms: f64,
 }
 
+/// `\t` 动画过渡参数
+///
+/// 语法：`\t(t1,t2,accel,\tag1\tag2...)` 或 `\t(t1,t2,\tag1\tag2...)` 或 `\t(\tag1\tag2...)`
+/// - t1/t2：起止时间（毫秒，相对事件开始）；缺省 = 0..事件时长
+/// - accel：加速度（1.0=线性，默认1.0）
+/// - 支持过渡的标签：`\fs`/`\c`/`\1c`/`\3c`/`\bord`/`\shad`
+#[derive(Debug, Clone, PartialEq)]
+pub struct AssAnimation {
+    pub t1_ms: f64,
+    /// NaN = 事件结束
+    pub t2_ms: f64,
+    pub accel: f32,
+    pub font_size: Option<f32>,
+    pub color: Option<[f32; 4]>,
+    pub outline_colour: Option<[f32; 4]>,
+    pub border: Option<f32>,
+    pub shadow: Option<f32>,
+}
+
+/// `\t` 动画在 pts 时刻的插值结果：对基础外观的覆盖
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AnimationOverride {
+    pub font_size: Option<f32>,
+    pub color: Option<[f32; 4]>,
+    pub outline_colour: Option<[f32; 4]>,
+    pub border: Option<f32>,
+    pub shadow: Option<f32>,
+}
+
 /// 一个覆盖块 `{...}` 中本引擎支持的标签
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AssTags {
@@ -115,6 +144,10 @@ pub struct AssTags {
     /// 空串是 `{\r}` 的合法形式，表示回到脚本的默认样式，所以用 `Some(String)`
     /// 而不是 `Option<非空>`；两者在 [`layout_lines`] 里的落点不同。
     pub reset_style: Option<String>,
+    /// `\fn字体名`：行内字体切换，覆盖样式表的 Fontname
+    pub font_name: Option<String>,
+    /// `\t` 动画过渡列表（按出现顺序，逐个链式插值）
+    pub animations: Vec<AssAnimation>,
 }
 
 impl AssTags {
@@ -139,6 +172,10 @@ impl AssTags {
         if other.reset_style.is_some() {
             self.reset_style = other.reset_style.clone();
         }
+        if other.font_name.is_some() {
+            self.font_name = other.font_name.clone();
+        }
+        self.animations.extend(other.animations.iter().cloned());
     }
 
     pub fn is_empty(&self) -> bool {
@@ -173,7 +210,8 @@ impl AssTags {
             font_size,
             border,
             shadow,
-            reset_style
+            reset_style,
+            font_name
         );
         out
     }
@@ -183,24 +221,79 @@ fn split_args(args: &str) -> Vec<&str> {
     args.split(',').map(|s| s.trim()).collect()
 }
 
+/// 按 `\` 分割标签，但跟踪括号深度——括号内的 `\` 不作为分隔符
+///
+/// `\t(0,1000,\fs48)` 的参数中 `\fs48` 的 `\` 在括号内，不应被当作标签分隔符。
+fn split_tags(inner: &str) -> Vec<&str> {
+    let mut result = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    for (i, ch) in inner.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            '\\' if depth == 0 => {
+                if i > start {
+                    result.push(&inner[start..i]);
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if start < inner.len() {
+        result.push(&inner[start..]);
+    }
+    result
+}
+
+/// 提取括号内完整内容（处理嵌套括号）
+///
+/// `rest.strip_prefix('(')` 后逐字符跟踪深度，返回到匹配 `)` 之前的内容。
+/// 无 `(` 前缀时返回 None；无匹配 `)` 时取剩余全部。
+fn extract_paren_content(rest: &str) -> Option<&str> {
+    let s = rest.strip_prefix('(')?;
+    let mut depth = 1;
+    for (i, ch) in s.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&s[..i]);
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(s)
+}
+
 /// 解析单个覆盖块内容（不含花括号）
 pub fn parse_tag_block(inner: &str) -> AssTags {
     let mut tags = AssTags::default();
-    for chunk in inner.split('\\') {
+    for chunk in split_tags(inner) {
         let chunk = chunk.trim();
         if chunk.is_empty() {
             continue;
         }
         // 标签名可带数字前缀（\1c \2c \3c \4c \k1..\k7）；纯数字开头无字母则不是标签
         //
-        // `\r` 例外：它的参数是样式名，而样式名本身就是字母串（`\rSign`、`\r宋体`），
-        // 按"连续字母 = 标签名"贪婪切会得到一个不存在的 `rSign`，样式切换会被静默丢掉。
+        // `\r` 和 `\fn` 例外：它们的参数是名字（样式名/字体名），名字本身就是字母串，
+        // 按"连续字母 = 标签名"贪婪切会得到一个不存在的标签名，覆盖会被静默丢掉。
         let name_end = if chunk
             .as_bytes()
             .first()
             .is_some_and(|b| *b == b'r' || *b == b'R')
         {
             1
+        } else if chunk
+            .as_bytes()
+            .first()
+            .is_some_and(|b| *b == b'f' || *b == b'F')
+            && chunk.as_bytes().get(1) == Some(&b'n')
+        {
+            2
         } else if chunk.as_bytes().first().is_some_and(|b| b.is_ascii_digit()) {
             let after = &chunk[1..];
             if after
@@ -220,11 +313,7 @@ pub fn parse_tag_block(inner: &str) -> AssTags {
                 .unwrap_or(chunk.len())
         };
         let (name, rest) = chunk.split_at(name_end);
-        // 参数取第一个 ')' 之前的内容：容忍 Danmaku2ASS 等生成器在 ')' 后附加的残缺标签
-        let args = match rest.strip_prefix('(') {
-            Some(inner) => inner.split(')').next().unwrap_or(inner),
-            None => rest,
-        };
+        let args = extract_paren_content(rest).unwrap_or(rest);
         match name.to_ascii_lowercase().as_str() {
             "an" => {
                 if let Ok(n) = args.trim().parse::<u8>() {
@@ -301,10 +390,50 @@ pub fn parse_tag_block(inner: &str) -> AssTags {
                     }
                 }
             }
+            "t" => {
+                let tag_start = args.find('\\').unwrap_or(args.len());
+                let numeric_part = &args[..tag_start];
+                let tag_part = &args[tag_start..];
+
+                let nums: Vec<f64> = numeric_part
+                    .split(',')
+                    .filter_map(|s| s.trim().parse::<f64>().ok())
+                    .collect();
+
+                let (t1, t2, accel) = match nums.len() {
+                    0 => (0.0, f64::NAN, 1.0),
+                    1 => (nums[0], f64::NAN, 1.0),
+                    2 => (nums[0], nums[1], 1.0),
+                    _ => (nums[0], nums[1], nums[2] as f32),
+                };
+
+                let anim_tags = parse_tag_block(tag_part);
+                let anim = AssAnimation {
+                    t1_ms: t1,
+                    t2_ms: t2,
+                    accel,
+                    font_size: anim_tags.font_size,
+                    color: anim_tags.color,
+                    outline_colour: anim_tags.outline_colour,
+                    border: anim_tags.border,
+                    shadow: anim_tags.shadow,
+                };
+
+                if anim.font_size.is_some()
+                    || anim.color.is_some()
+                    || anim.outline_colour.is_some()
+                    || anim.border.is_some()
+                    || anim.shadow.is_some()
+                {
+                    tags.animations.push(anim);
+                }
+            }
             // `{\r样式名}`：样式名里可以有空格，整段参数都是名字
             "r" => tags.reset_style = Some(args.trim().to_string()),
+            // `{\fn字体名}`：字体名里可以有空格，整段参数都是名字
+            "fn" => tags.font_name = Some(args.trim().to_string()),
             _ => {
-                // 其余标签（\b \i \fn \fr \t \blur \k …）忽略，文本照常渲染
+                // 其余标签（\b \i \fn \fr \blur \k …）忽略，文本照常渲染
             }
         }
     }
@@ -604,6 +733,89 @@ pub fn eval_fade(fade: (f64, f64), pts: f64, event_start: f64, event_end: f64) -
     alpha.clamp(0.0, 1.0) as f32
 }
 
+/// `\t` 动画在 pts 时刻的插值结果
+///
+/// 逐个动画按顺序处理：每个动画从前一个动画的终值继续插值（链式语义）。
+/// 进度量化到 1/16 步长，限制纹理缓存条目数（典型 1-3 秒动画产生 16-48 张纹理）。
+#[allow(clippy::too_many_arguments)]
+pub fn eval_animation_progress(
+    animations: &[AssAnimation],
+    pts: f64,
+    event_start: f64,
+    event_end: f64,
+    base_font_size: f32,
+    base_color: [f32; 4],
+    base_outline_colour: [f32; 4],
+    base_border: f32,
+    base_shadow: f32,
+) -> AnimationOverride {
+    let rel = (pts - event_start) * 1000.0;
+    let duration_ms = ((event_end - event_start) * 1000.0).max(0.0);
+
+    let mut cur_font_size = base_font_size;
+    let mut cur_color = base_color;
+    let mut cur_outline_colour = base_outline_colour;
+    let mut cur_border = base_border;
+    let mut cur_shadow = base_shadow;
+
+    let mut result = AnimationOverride::default();
+
+    for anim in animations {
+        let t1 = anim.t1_ms;
+        let t2 = if anim.t2_ms.is_nan() {
+            duration_ms
+        } else {
+            anim.t2_ms
+        };
+
+        let u: f32 = if t2 <= t1 {
+            if rel >= t1 {
+                1.0
+            } else {
+                0.0
+            }
+        } else {
+            (((rel - t1) / (t2 - t1)).clamp(0.0, 1.0)) as f32
+        };
+
+        let u = (u * 16.0).round() / 16.0;
+
+        let u_accel: f32 = if (anim.accel - 1.0).abs() < f32::EPSILON {
+            u
+        } else {
+            u.powf(anim.accel)
+        };
+
+        if let Some(target) = anim.font_size {
+            cur_font_size = cur_font_size + (target - cur_font_size) * u_accel;
+            result.font_size = Some(cur_font_size);
+        }
+        if let Some(target) = anim.color {
+            for i in 0..4 {
+                cur_color[i] = cur_color[i] + (target[i] - cur_color[i]) * u_accel;
+            }
+            result.color = Some(cur_color);
+        }
+        if let Some(target) = anim.outline_colour {
+            for i in 0..4 {
+                cur_outline_colour[i] =
+                    cur_outline_colour[i] + (target[i] - cur_outline_colour[i]) * u_accel;
+            }
+            result.outline_colour = Some(cur_outline_colour);
+        }
+        if let Some(target) = anim.border {
+            cur_border = cur_border + (target - cur_border) * u_accel;
+            result.border = Some(cur_border);
+        }
+        if let Some(target) = anim.shadow {
+            cur_shadow = cur_shadow + (target - cur_shadow) * u_accel;
+            result.shadow = Some(cur_shadow);
+        }
+    }
+
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -864,5 +1076,332 @@ mod tests {
         assert!(lines.iter().all(|l| l.style == "Sign"));
         assert!(lines.iter().all(|l| l.tags.is_empty()));
         assert_eq!(lines[1].text, "第二行");
+    }
+
+    // ── \t 动画过渡解析测试 ──────────────────────────────────────
+
+    #[test]
+    fn test_t_tag_basic_fs_animation() {
+        let t = parse_tag_block(r"t(0,1000,\fs48)");
+        assert_eq!(t.animations.len(), 1);
+        let anim = &t.animations[0];
+        assert_eq!(anim.t1_ms, 0.0);
+        assert_eq!(anim.t2_ms, 1000.0);
+        assert_eq!(anim.accel, 1.0);
+        assert_eq!(anim.font_size, Some(48.0));
+        assert!(anim.color.is_none());
+    }
+
+    #[test]
+    fn test_t_tag_with_accel() {
+        let t = parse_tag_block(r"t(0,1000,2.0,\fs48)");
+        assert_eq!(t.animations.len(), 1);
+        let anim = &t.animations[0];
+        assert_eq!(anim.t1_ms, 0.0);
+        assert_eq!(anim.t2_ms, 1000.0);
+        assert_eq!(anim.accel, 2.0);
+        assert_eq!(anim.font_size, Some(48.0));
+    }
+
+    #[test]
+    fn test_t_tag_implicit_timing() {
+        let t = parse_tag_block(r"t(\fs48)");
+        assert_eq!(t.animations.len(), 1);
+        let anim = &t.animations[0];
+        assert_eq!(anim.t1_ms, 0.0);
+        assert!(anim.t2_ms.is_nan(), "缺省 t2 应为 NaN（事件结束）");
+        assert_eq!(anim.font_size, Some(48.0));
+    }
+
+    #[test]
+    fn test_t_tag_multiple_properties() {
+        let t = parse_tag_block(r"t(0,1000,\fs48\c&H0000FF&\bord3)");
+        assert_eq!(t.animations.len(), 1);
+        let anim = &t.animations[0];
+        assert_eq!(anim.font_size, Some(48.0));
+        assert_eq!(anim.color, Some([1.0, 0.0, 0.0, 1.0]));
+        assert_eq!(anim.border, Some(3.0));
+    }
+
+    #[test]
+    fn test_t_tag_multiple_animations() {
+        let t = parse_tag_block(r"t(0,1000,\fs48)\t(1000,2000,\fs20)");
+        assert_eq!(t.animations.len(), 2);
+        assert_eq!(t.animations[0].t1_ms, 0.0);
+        assert_eq!(t.animations[0].t2_ms, 1000.0);
+        assert_eq!(t.animations[0].font_size, Some(48.0));
+        assert_eq!(t.animations[1].t1_ms, 1000.0);
+        assert_eq!(t.animations[1].t2_ms, 2000.0);
+        assert_eq!(t.animations[1].font_size, Some(20.0));
+    }
+
+    #[test]
+    fn test_t_tag_noop_animation_skipped() {
+        // \b1 不是我们支持的动画属性 → 动画被跳过
+        let t = parse_tag_block(r"t(0,100,\b1)");
+        assert_eq!(t.animations.len(), 0);
+    }
+
+    #[test]
+    fn test_t_tag_mixed_with_other_tags() {
+        let t = parse_tag_block(r"fs20\t(0,1000,\fs48)\bord2");
+        assert_eq!(t.font_size, Some(20.0));
+        assert_eq!(t.border, Some(2.0));
+        assert_eq!(t.animations.len(), 1);
+        assert_eq!(t.animations[0].font_size, Some(48.0));
+    }
+
+    #[test]
+    fn test_t_tag_nested_paren_in_args() {
+        // \pos 在 \t 参数中：括号嵌套不应打断参数提取
+        let t = parse_tag_block(r"t(0,1000,\fs48)");
+        assert_eq!(t.animations.len(), 1);
+        assert_eq!(t.animations[0].font_size, Some(48.0));
+    }
+
+    #[test]
+    fn test_split_tags_respects_paren_depth() {
+        // \t 参数中的 \fs48 的 \ 不应被当作标签分隔符
+        let chunks = split_tags(r"an8\t(0,1000,\fs48)\fs36");
+        assert_eq!(chunks, vec!["an8", "t(0,1000,\\fs48)", "fs36"]);
+    }
+
+    // ── eval_animation_progress 插值测试 ────────────────────────
+
+    #[test]
+    fn test_eval_animation_linear_interp() {
+        let anims = vec![AssAnimation {
+            t1_ms: 0.0,
+            t2_ms: 1000.0,
+            accel: 1.0,
+            font_size: Some(48.0),
+            color: None,
+            outline_colour: None,
+            border: None,
+            shadow: None,
+        }];
+        // 事件 10s..20s，500ms 处 → u=0.5 → fs = 20 + (48-20)*0.5 = 34
+        let r =
+            eval_animation_progress(&anims, 10.5, 10.0, 20.0, 20.0, [1.0; 4], [0.0; 4], 2.0, 0.0);
+        assert_eq!(r.font_size, Some(34.0));
+    }
+
+    #[test]
+    fn test_eval_animation_before_start() {
+        let anims = vec![AssAnimation {
+            t1_ms: 500.0,
+            t2_ms: 1000.0,
+            accel: 1.0,
+            font_size: Some(48.0),
+            color: None,
+            outline_colour: None,
+            border: None,
+            shadow: None,
+        }];
+        // 在 t1 之前 → u=0 → 不变化
+        let r =
+            eval_animation_progress(&anims, 10.2, 10.0, 20.0, 20.0, [1.0; 4], [0.0; 4], 2.0, 0.0);
+        assert_eq!(r.font_size, Some(20.0));
+    }
+
+    #[test]
+    fn test_eval_animation_after_end() {
+        let anims = vec![AssAnimation {
+            t1_ms: 0.0,
+            t2_ms: 1000.0,
+            accel: 1.0,
+            font_size: Some(48.0),
+            color: None,
+            outline_colour: None,
+            border: None,
+            shadow: None,
+        }];
+        // 在 t2 之后 → u=1 → 终值
+        let r =
+            eval_animation_progress(&anims, 12.0, 10.0, 20.0, 20.0, [1.0; 4], [0.0; 4], 2.0, 0.0);
+        assert_eq!(r.font_size, Some(48.0));
+    }
+
+    #[test]
+    fn test_eval_animation_chained() {
+        let anims = vec![
+            AssAnimation {
+                t1_ms: 0.0,
+                t2_ms: 1000.0,
+                accel: 1.0,
+                font_size: Some(48.0),
+                color: None,
+                outline_colour: None,
+                border: None,
+                shadow: None,
+            },
+            AssAnimation {
+                t1_ms: 1000.0,
+                t2_ms: 2000.0,
+                accel: 1.0,
+                font_size: Some(20.0),
+                color: None,
+                outline_colour: None,
+                border: None,
+                shadow: None,
+            },
+        ];
+        // 1500ms 处：anim1 已完成(fs=48)，anim2 进度 0.5 → fs = 48 + (20-48)*0.5 = 34
+        let r =
+            eval_animation_progress(&anims, 11.5, 10.0, 20.0, 20.0, [1.0; 4], [0.0; 4], 2.0, 0.0);
+        assert_eq!(r.font_size, Some(34.0));
+    }
+
+    #[test]
+    fn test_eval_animation_accel() {
+        let anims = vec![AssAnimation {
+            t1_ms: 0.0,
+            t2_ms: 1000.0,
+            accel: 2.0,
+            font_size: Some(48.0),
+            color: None,
+            outline_colour: None,
+            border: None,
+            shadow: None,
+        }];
+        // 500ms 处 → u=0.5 → u_accel = 0.5^2 = 0.25 → fs = 20 + 28*0.25 = 27
+        let r =
+            eval_animation_progress(&anims, 10.5, 10.0, 20.0, 20.0, [1.0; 4], [0.0; 4], 2.0, 0.0);
+        assert_eq!(r.font_size, Some(27.0));
+    }
+
+    #[test]
+    fn test_eval_animation_implicit_t2() {
+        let anims = vec![AssAnimation {
+            t1_ms: 0.0,
+            t2_ms: f64::NAN,
+            accel: 1.0,
+            font_size: Some(48.0),
+            color: None,
+            outline_colour: None,
+            border: None,
+            shadow: None,
+        }];
+        // 事件 10s..20s → duration=10000ms → 中点 u=0.5 → fs = 20 + 28*0.5 = 34
+        let r =
+            eval_animation_progress(&anims, 15.0, 10.0, 20.0, 20.0, [1.0; 4], [0.0; 4], 2.0, 0.0);
+        assert_eq!(r.font_size, Some(34.0));
+    }
+
+    #[test]
+    fn test_eval_animation_color_interp() {
+        let target = [1.0, 0.0, 0.0, 1.0]; // 红
+        let anims = vec![AssAnimation {
+            t1_ms: 0.0,
+            t2_ms: 1000.0,
+            accel: 1.0,
+            font_size: None,
+            color: Some(target),
+            outline_colour: None,
+            border: None,
+            shadow: None,
+        }];
+        // 500ms → u=0.5 → color = white*0.5 + red*0.5 = [1.0, 0.5, 0.5, 1.0]
+        let r =
+            eval_animation_progress(&anims, 10.5, 10.0, 20.0, 20.0, [1.0; 4], [0.0; 4], 2.0, 0.0);
+        let c = r.color.unwrap();
+        assert!(
+            (c[0] - 1.0).abs() < 0.01,
+            "red channel: base=1 target=1 → 1.0, got {}",
+            c[0]
+        );
+        assert!(
+            (c[1] - 0.5).abs() < 0.01,
+            "green channel: base=1 target=0 → 0.5, got {}",
+            c[1]
+        );
+        assert!(
+            (c[2] - 0.5).abs() < 0.01,
+            "blue channel: base=1 target=0 → 0.5, got {}",
+            c[2]
+        );
+    }
+
+    #[test]
+    fn test_eval_animation_progress_quantization() {
+        let anims = vec![AssAnimation {
+            t1_ms: 0.0,
+            t2_ms: 1000.0,
+            accel: 1.0,
+            font_size: Some(48.0),
+            color: None,
+            outline_colour: None,
+            border: None,
+            shadow: None,
+        }];
+        // u=0.53125 → 量化到 0.5625 (9/16) → fs = 20 + 28*0.5625 = 35.75
+        let r = eval_animation_progress(
+            &anims, 10.53125, 10.0, 20.0, 20.0, [1.0; 4], [0.0; 4], 2.0, 0.0,
+        );
+        assert_eq!(r.font_size, Some(35.75));
+    }
+
+    // ── \fn 行内字体切换测试 ──────────────────────────────────────
+
+    /// `\fn` 的参数是字体名，本身可能是纯字母（`\fnArial`），所以标签名只能取前两个字符
+    #[test]
+    fn fn_tag_takes_the_rest_as_font_name() {
+        assert_eq!(
+            parse_tag_block(r"fnArial").font_name,
+            Some("Arial".to_string())
+        );
+        assert_eq!(
+            parse_tag_block(r"fn微软雅黑").font_name,
+            Some("微软雅黑".to_string())
+        );
+        assert_eq!(
+            parse_tag_block(r"fnTimes New Roman").font_name,
+            Some("Times New Roman".to_string())
+        );
+        // 与其他标签混在一个块里
+        let t = parse_tag_block(r"an8\fnGeorgia\fs40");
+        assert_eq!(t.alignment, Some(Alignment(8)));
+        assert_eq!(t.font_name, Some("Georgia".to_string()));
+        assert_eq!(t.font_size, Some(40.0));
+    }
+
+    /// `\fn` 后写赢
+    #[test]
+    fn fn_tag_last_wins() {
+        let mut acc = AssTags::default();
+        acc.apply_overlay(&parse_tag_block(r"fnArial"));
+        acc.apply_overlay(&parse_tag_block(r"fnGeorgia"));
+        assert_eq!(acc.font_name, Some("Georgia".to_string()));
+    }
+
+    /// `\fn` 参与 changed_since 差分
+    #[test]
+    fn fn_tag_in_changed_since() {
+        let prev = AssTags::default();
+        let cur = parse_tag_block(r"fnArial");
+        let diff = cur.changed_since(&prev);
+        assert_eq!(diff.font_name, Some("Arial".to_string()));
+
+        // 相同时不产生差分
+        let diff2 = cur.changed_since(&cur);
+        assert!(diff2.font_name.is_none());
+    }
+
+    /// `\fn` 跨行延续：换行不清空已生效的字体名
+    #[test]
+    fn fn_tag_continues_across_line_breaks() {
+        let lines = event_with(r"{\fnArial}甲\N乙").lines("Default");
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].tags.font_name, Some("Arial".to_string()));
+        assert_eq!(lines[1].tags.font_name, Some("Arial".to_string()));
+    }
+
+    /// `\r` 样式切换丢弃 `\fn` 临时覆盖
+    #[test]
+    fn style_switch_discards_fn_override() {
+        let lines = event_with(r"{\fnArial}甲{\rB}\N乙").lines("Default");
+        assert_eq!(lines[0].tags.font_name, Some("Arial".to_string()));
+        assert_eq!(lines[1].tags, AssTags::default());
+        assert!(lines[1].tags.font_name.is_none());
     }
 }

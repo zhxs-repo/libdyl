@@ -11,8 +11,8 @@ use dyl_core::contract::{
     AbLoop, Chapter, Command, CommandCompleted, CommandOp, CommandStatus, DanmakuSnapshot,
     DecodeBackend, DecodeMode, DecodeSnapshot, ErrorCode, ErrorEvent, ErrorInfo, Event, FileLoaded,
     MediaInfo, PlayerState, PositionChanged, SeekCompleted, SeekMode, SettingsChanged, Snapshot,
-    SnapshotError, StateChangeReason, StateChanged, StatsSnapshot, SubtitleSnapshot, TrackKind,
-    Warning, SCHEMA_VERSION,
+    SnapshotError, StateChangeReason, StateChanged, StatsSnapshot, SubtitleSnapshot,
+    SurfaceDetached, SurfaceStatus, SyncConfig, TrackKind, Warning, SCHEMA_VERSION,
 };
 use dyl_ffmpeg::TrackSelection;
 use dyl_pipeline::pipeline::SeekRequest;
@@ -85,6 +85,7 @@ pub(crate) struct ControlState {
     danmaku_count: u64,
     ab_loop: Option<AbLoop>,
     chapters: Vec<Chapter>,
+    sync_config: SyncConfig,
     last_error: Option<SnapshotError>,
 
     pipeline: Option<Arc<Pipeline>>,
@@ -133,6 +134,7 @@ impl ControlState {
             danmaku_count: 0,
             ab_loop: None,
             chapters: Vec::new(),
+            sync_config: SyncConfig::default(),
             last_error: None,
             pipeline: None,
             session: 0,
@@ -288,6 +290,7 @@ impl ControlState {
             Command::SetAudioDelay { delay_ms } => self.cmd_set_audio_delay(request_id, delay_ms),
             Command::SetAbLoop { a_ms, b_ms } => self.cmd_set_ab_loop(request_id, a_ms, b_ms),
             Command::SeekChapter { index } => self.cmd_seek_chapter(request_id, index),
+            Command::SetSyncConfig { config } => self.cmd_set_sync_config(request_id, config),
         }
     }
 
@@ -739,6 +742,17 @@ impl ControlState {
         );
     }
 
+    fn cmd_set_sync_config(&mut self, request_id: u64, config: Option<SyncConfig>) {
+        let op = CommandOp::SetSyncConfig;
+        self.sync_config = config.unwrap_or_default();
+        if let Some(pipeline) = &self.pipeline {
+            pipeline.set_sync_config(&self.sync_config);
+        }
+        self.publish();
+        self.emit_settings();
+        self.complete_ok(request_id, op);
+    }
+
     // ── Worker 回调 ─────────────────────────────────────────────
 
     fn handle_load_done(&mut self, outcome: LoadOutcome) {
@@ -970,6 +984,7 @@ impl ControlState {
             pipeline.set_mute(self.muted);
             pipeline.set_speed(self.speed);
             pipeline.set_audio_delay(self.audio_delay_ms);
+            pipeline.set_sync_config(&self.sync_config);
         }
     }
 
@@ -1193,9 +1208,21 @@ impl ControlState {
         if self.state != PlayerState::Playing || self.pipeline.is_none() {
             return;
         }
-        // AB 循环：播放到 B 点自动跳回 A 点。
-        // 有用户 seek / 换轨恢复 / 上一次 AB seek 在途时不叠加：内部 seek 不建
-        // pending_seek（没有对应命令），靠 ab_seek_tag 单独记账，落地前不再发新的
+        // Surface lost 检测：仅在 Playing 状态下检查，因为渲染线程只在 Playing 时
+        // present 帧（paused 时无 present 调用，不会触发 wgpu::CurrentSurfaceTexture::Lost）。
+        if self.shared.output.take_surface_lost() {
+            let kind = {
+                let mut runtime = self.shared.surface.lock();
+                runtime.status = SurfaceStatus::Lost;
+                runtime.kind
+            };
+            tracing::error!("Surface lost detected (GPU device removed or window destroyed)");
+            if let Some(kind) = kind {
+                self.events
+                    .emit(Event::SurfaceDetached(SurfaceDetached { kind }));
+            }
+            self.publish();
+        }
         if let Some(ab) = self.ab_loop {
             if self.pending_seek.is_none()
                 && self.pending_switch.is_none()
@@ -1405,6 +1432,7 @@ impl ControlState {
             },
             ab_loop: self.ab_loop,
             chapters: self.chapters.clone(),
+            sync_config: self.sync_config.clone(),
             surface,
             stats: StatsSnapshot {
                 rendered_frames: stats.rendered_frames,
@@ -1441,6 +1469,7 @@ impl ControlState {
             audio_delay_ms: self.audio_delay_ms,
             danmaku_visible: self.danmaku_visible,
             danmaku_opacity: self.danmaku_opacity,
+            sync_config: self.sync_config.clone(),
         }));
     }
 

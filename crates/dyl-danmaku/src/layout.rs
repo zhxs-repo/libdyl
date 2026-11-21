@@ -9,12 +9,17 @@
 //! - FilterSystem 过滤链：类型屏蔽 / 数量密度 / 关键词 / 去重合并
 //! - max_lines 行数限制
 
+use std::sync::Arc;
+
 use crate::dfm_core::filters::{FilterContext, FilterSystem};
 use crate::dfm_core::model::{
     DanmakuItem as DfmItem, DanmakuType as DfmType, Duration, GlobalFlags,
 };
 use crate::dfm_core::retainer::{row_span_for, total_rows_for, DanmakuRetainer, GRATING};
 use crate::types::{DanmakuConfig, DanmakuInstance, DanmakuItem, DanmakuMode};
+
+/// 文本宽度量测回调：`(text, font_size) -> width_px`
+pub type TextMeasurer = Arc<dyn Fn(&str, f32) -> f32 + Send + Sync>;
 
 /// 弹幕区上下留白（像素），同时是行栅格的原点偏移
 const MARGIN: f32 = 2.0;
@@ -97,11 +102,19 @@ fn item_to_dfm(
 /// 布局引擎 — 将弹幕列表转换为带坐标的实例列表
 pub struct LayoutEngine {
     config: DanmakuConfig,
+    text_measurer: Option<TextMeasurer>,
 }
 
 impl LayoutEngine {
     pub fn new(config: DanmakuConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            text_measurer: None,
+        }
+    }
+
+    pub fn set_text_measurer(&mut self, measurer: TextMeasurer) {
+        self.text_measurer = Some(measurer);
     }
 
     /// 估算文本宽度（像素）
@@ -134,6 +147,7 @@ impl LayoutEngine {
         let font_scale = self.config.font_scale;
 
         // ── 1. 构建 DFM 内部 item 列表 ──
+        let text_measurer = self.text_measurer.clone();
         let mut dfm_items: Vec<(u32, DfmItem)> = items
             .iter()
             .enumerate()
@@ -144,6 +158,18 @@ impl LayoutEngine {
                 let mut dfm = item_to_dfm(item, i as u32, scroll_dur_ms, fixed_dur_ms, font_scale);
                 let outline_px =
                     resolve_outline_px(item.font_size as f32 * font_scale, outline_multiplier);
+
+                if let Some(measurer) = &text_measurer {
+                    let exact_width = measurer(&dfm.text, dfm.text_size);
+                    dfm.paint_width = exact_width + outline_px * 2.0;
+                    dfm.paint_height = dfm.text_size * 1.2;
+                    if dfm.danmaku_type.is_scroll() {
+                        let distance = view_w + dfm.paint_width;
+                        dfm.step_x = distance / dfm.duration_ms as f32;
+                    }
+                    dfm.flags.measure = flags.measure_flag;
+                }
+
                 dfm.measure_with_outline(view_w, view_h, &flags, outline_px);
                 Some((i as u32, dfm))
             })
@@ -386,16 +412,18 @@ impl LayoutEngine {
         new_width: f32,
         new_height: f32,
         config: &DanmakuConfig,
+        text_measurer: Option<&TextMeasurer>,
     ) -> (Vec<DanmakuInstance>, PreparedLayout) {
         let new_config = DanmakuConfig {
             viewport_width: new_width,
             viewport_height: new_height,
-            // font_scale 由调用方按固定参考字号给出（见 reference_font_scale）：
-            // 它与画布尺寸无关，这里再按 new_height 重算等于把字号绑回窗口大小。
             font_scale: config.font_scale,
             ..config.clone()
         };
-        let engine = LayoutEngine::new(new_config);
+        let mut engine = LayoutEngine::new(new_config);
+        if let Some(measurer) = text_measurer {
+            engine.set_text_measurer(measurer.clone());
+        }
         let instances = engine.layout(items);
         let prepared = engine.prepare(&instances);
         (instances, prepared)
@@ -960,7 +988,7 @@ mod tests {
         let before = engine.prepare(&engine.layout(&items));
 
         // 把窗口缩小一半
-        let (instances, after) = LayoutEngine::relayout(&items, 960.0, 540.0, &cfg);
+        let (instances, after) = LayoutEngine::relayout(&items, 960.0, 540.0, &cfg, None);
 
         // 调用方给的系数被原样保留（窗口变了不等于字号要变）
         assert_eq!(
@@ -1031,7 +1059,8 @@ mod tests {
         assert_eq!(instances[0].start_x, 1920.0);
 
         // relayout with new viewport
-        let (new_instances, _prepared) = LayoutEngine::relayout(&items, 1280.0, 720.0, &config);
+        let (new_instances, _prepared) =
+            LayoutEngine::relayout(&items, 1280.0, 720.0, &config, None);
         assert_eq!(new_instances.len(), 1);
         assert_eq!(new_instances[0].start_x, 1280.0);
     }

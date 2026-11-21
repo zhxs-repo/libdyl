@@ -25,8 +25,8 @@ pub use event::{
 pub use matrix::{MatrixCell, MatrixStatus, RejectSpec, SameTarget, StateMatrix, TransitionTarget};
 pub use snapshot::{
     AbLoop, AudioStreamInfo, Chapter, DanmakuSnapshot, DecodeSnapshot, MediaInfo, Snapshot,
-    SnapshotError, StatsSnapshot, SubtitleSnapshot, SurfaceSnapshot, TrackInfo, TrackKind,
-    VideoStreamInfo,
+    SnapshotError, StatsSnapshot, SubtitleSnapshot, SurfaceSnapshot, SyncConfig, TrackInfo,
+    TrackKind, VideoStreamInfo,
 };
 pub use surface::SurfaceDescriptor;
 
@@ -139,10 +139,11 @@ pub enum CommandOp {
     SetAudioDelay,
     SetAbLoop,
     SeekChapter,
+    SetSyncConfig,
 }
 
 impl CommandOp {
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 22] = [
         Self::LoadFile,
         Self::Play,
         Self::Pause,
@@ -164,6 +165,7 @@ impl CommandOp {
         Self::SetAudioDelay,
         Self::SetAbLoop,
         Self::SeekChapter,
+        Self::SetSyncConfig,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -189,6 +191,7 @@ impl CommandOp {
             Self::SetAudioDelay => "set_audio_delay",
             Self::SetAbLoop => "set_ab_loop",
             Self::SeekChapter => "seek_chapter",
+            Self::SetSyncConfig => "set_sync_config",
         }
     }
 }

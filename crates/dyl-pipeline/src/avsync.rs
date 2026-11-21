@@ -142,10 +142,10 @@ pub struct AVSync {
     state: Mutex<ClockState>,
     audio_clock: Mutex<Option<AudioClock>>,
     clock_context: Mutex<Option<ClockContext>>,
-    gate: GateConfig,
-    max_sync_threshold: f64,
-    max_consecutive_drops: u32,
-    max_drift_secs: f64,
+    gate: Mutex<GateConfig>,
+    max_sync_threshold: AtomicU64,
+    max_consecutive_drops: AtomicU32,
+    max_drift_secs: AtomicU64,
     /// 播放速率（存储为 speed×1000 的定点数；1000 = 1.0x）— 挂钟模式时缩放流逝时间
     speed: Mutex<Arc<AtomicU32>>,
     /// 音频延迟（毫秒，正数推迟、负数提前）— 只在视频比对音频主时钟时扣除，
@@ -174,10 +174,10 @@ impl AVSync {
             }),
             audio_clock: Mutex::new(None),
             clock_context: Mutex::new(None),
-            gate: GateConfig::default(),
-            max_sync_threshold: 0.1,
-            max_consecutive_drops: 5,
-            max_drift_secs: 2.0,
+            gate: Mutex::new(GateConfig::default()),
+            max_sync_threshold: AtomicU64::new(0.1f64.to_bits()),
+            max_consecutive_drops: AtomicU32::new(5),
+            max_drift_secs: AtomicU64::new(2.0f64.to_bits()),
             speed: Mutex::new(Arc::new(AtomicU32::new(1000))),
             audio_delay_ms: AtomicI64::new(0),
         }
@@ -215,6 +215,23 @@ impl AVSync {
         self.audio_delay_ms.store(delay_ms, Ordering::Relaxed);
     }
 
+    /// 运行时更新同步阈值参数
+    ///
+    /// `set_sync_config` 极低频（用户手动调参），Mutex 开销可忽略。
+    /// `video_sync_decision` 和 `gated_audio` 每帧读取 gate 配置，持锁时间极短。
+    pub fn set_sync_config(&self, config: &dyl_core::contract::SyncConfig) {
+        let mut gate = self.gate.lock();
+        gate.max_age = Duration::from_millis(config.gate_max_age_ms);
+        gate.regression_tolerance = config.gate_regression_tolerance;
+        gate.floor_slack = config.gate_floor_slack;
+        self.max_sync_threshold
+            .store(config.max_sync_threshold.to_bits(), Ordering::Relaxed);
+        self.max_consecutive_drops
+            .store(config.max_consecutive_drops, Ordering::Relaxed);
+        self.max_drift_secs
+            .store(config.max_drift_secs.to_bits(), Ordering::Relaxed);
+    }
+
     /// 替换播放速率的共享 Arc（由 Pipeline 在 start 时注入）
     pub fn set_speed_arc(&self, speed: Arc<AtomicU32>) {
         *self.speed.lock() = speed;
@@ -245,13 +262,14 @@ impl AVSync {
         let clock = self.audio_clock.lock().clone()?;
         let obs = clock.observe()?;
         let (playing, generation) = self.gate_inputs();
+        let gate = self.gate.lock();
         let verdict = gate_observation(
             &obs,
             state.accepted,
             playing,
             generation,
             state.floor_pts,
-            &self.gate,
+            &gate,
         );
         match verdict {
             Verdict::Baseline | Verdict::Advance => {
@@ -352,13 +370,13 @@ impl AVSync {
             // 帧比时钟超前 > 10ms → 等待
             state.consecutive_drops = 0;
             VideoSyncDecision::Wait(diff.min(0.05))
-        } else if diff < -self.max_sync_threshold {
+        } else if diff < -f64::from_bits(self.max_sync_threshold.load(Ordering::Relaxed)) {
             // 帧落后超过阈值
             state.consecutive_drops += 1;
 
             // 防死亡螺旋：连续丢帧过多 或 漂移过大 → 重新同步
-            if state.consecutive_drops >= self.max_consecutive_drops
-                || (-diff) > self.max_drift_secs
+            if state.consecutive_drops >= self.max_consecutive_drops.load(Ordering::Relaxed)
+                || (-diff) > f64::from_bits(self.max_drift_secs.load(Ordering::Relaxed))
             {
                 tracing::warn!(
                     "AVSync: re-sync after {} consecutive drops, drift={:.3}s, \
@@ -654,6 +672,39 @@ mod tests {
         assert!(
             matches!(decision, VideoSyncDecision::Display),
             "Expected Display after 5 consecutive drops, got {:?}",
+            decision
+        );
+    }
+
+    /// `set_sync_config` 写入后，`video_sync_decision` 的丢帧阈值和死亡螺旋
+    /// 限制应随新配置变化——验证写入路径真正生效
+    #[test]
+    fn set_sync_config_updates_thresholds() {
+        let sync = AVSync::new();
+        sync.set_first_frame_time(0.0);
+
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        let config = dyl_core::contract::SyncConfig {
+            max_sync_threshold: 0.001,
+            max_consecutive_drops: 3,
+            max_drift_secs: 10.0,
+            gate_max_age_ms: 500,
+            gate_regression_tolerance: 0.05,
+            gate_floor_slack: 1.0,
+        };
+        sync.set_sync_config(&config);
+
+        // max_consecutive_drops=3 → 前 2 次 Drop，第 3 次 consecutive_drops 达到 3 触发 re-sync
+        for _ in 0..2 {
+            let decision = sync.video_sync_decision(0.0);
+            assert!(matches!(decision, VideoSyncDecision::Drop));
+        }
+
+        let decision = sync.video_sync_decision(0.0);
+        assert!(
+            matches!(decision, VideoSyncDecision::Display),
+            "Expected Display after 3 consecutive drops with max_consecutive_drops=3, got {:?}",
             decision
         );
     }

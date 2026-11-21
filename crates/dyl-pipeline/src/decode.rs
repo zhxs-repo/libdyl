@@ -128,6 +128,7 @@ fn handoff<T>(
 /// **节流机制**：当输出 buffer 超过 `MAX_BUFFER_FRAMES` 帧时，decode 线程
 /// 短暂睡眠等待 render 线程消费，避免解码远超渲染导致 AVSync 大量丢帧。
 const MAX_VIDEO_BUFFER_FRAMES: usize = 8;
+const MAX_AUDIO_BUFFER_FRAMES: usize = 16;
 
 pub fn video_decode_loop(
     pipeline: Arc<Pipeline>,
@@ -349,6 +350,12 @@ pub fn audio_decode_loop(
 
         watch.check();
 
+        if audio_frame_tx.len() >= MAX_AUDIO_BUFFER_FRAMES {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            watch.excuse();
+            continue;
+        }
+
         let seek_gen = pipeline.seek_generation.load(Ordering::Acquire);
         if seek_gen != last_seek_gen {
             last_seek_gen = seek_gen;
@@ -527,5 +534,94 @@ mod tests {
         drop(frame_rx);
         drain_decoder(&pipeline, &frame_tx, 0, "audio", BUDGET, || Ok(Some(1u8)));
         assert!(rx.try_recv().is_err(), "管线拆除时的退出不该报停滞");
+    }
+
+    /// 模拟解码器：每次 submit_packet 后 receive_frame 产出一帧，用于测试节流
+    struct FastAudioDecoder {
+        pending: usize,
+        pts_counter: i64,
+    }
+
+    impl FastAudioDecoder {
+        fn new() -> Self {
+            Self {
+                pending: 0,
+                pts_counter: 0,
+            }
+        }
+    }
+
+    impl AudioDecoder for FastAudioDecoder {
+        fn submit_packet(&mut self, _packet: &Packet) -> dyl_core::Result<()> {
+            self.pending += 1;
+            Ok(())
+        }
+
+        fn receive_frame(&mut self) -> dyl_core::Result<Option<AudioFrame>> {
+            if self.pending > 0 {
+                self.pending -= 1;
+                self.pts_counter += 1024;
+                Ok(Some(AudioFrame {
+                    pts: Some(self.pts_counter),
+                    time_base: ffmpeg_next::Rational::new(1, 48000),
+                    sample_rate: 48000,
+                    channels: 2,
+                    format: dyl_ffmpeg::SampleFormat::F32,
+                    samples: vec![0.0; 1024 * 2],
+                }))
+            } else {
+                Ok(None)
+            }
+        }
+
+        fn send_eof(&mut self) -> dyl_core::Result<()> {
+            Ok(())
+        }
+
+        fn flush(&mut self) {
+            self.pending = 0;
+        }
+    }
+
+    /// 音频解码速度远超播放速度时，节流逻辑防止通道积压
+    #[test]
+    fn audio_throttle_prevents_buffer_accumulation() {
+        let (pipeline, _rx) = pipeline_with_events();
+        let (pkt_tx, pkt_rx) = bounded::<Stamped<Packet>>(64);
+        let (frame_tx, frame_rx) = bounded::<Stamped<AudioFrame>>(64);
+
+        for i in 0..32 {
+            pkt_tx
+                .send(Stamped::new(
+                    0,
+                    Packet {
+                        data: vec![],
+                        stream_index: 0,
+                        pts: Some(i * 1024),
+                        dts: Some(i * 1024),
+                        duration: Some(1024),
+                        time_base: ffmpeg_next::Rational::new(1, 48000),
+                        is_key: false,
+                    },
+                ))
+                .unwrap();
+        }
+        drop(pkt_tx);
+
+        let p = pipeline.clone();
+        let handle = std::thread::spawn(move || {
+            audio_decode_loop(p, Box::new(FastAudioDecoder::new()), pkt_rx, frame_tx)
+        });
+
+        std::thread::sleep(Duration::from_millis(300));
+
+        let buffered = frame_rx.len();
+        assert!(
+            buffered <= MAX_AUDIO_BUFFER_FRAMES + 1,
+            "节流应限制通道积压，实际 {buffered} > MAX_AUDIO_BUFFER_FRAMES({MAX_AUDIO_BUFFER_FRAMES})"
+        );
+
+        pipeline.shutdown.store(true, Ordering::Release);
+        let _ = handle.join();
     }
 }

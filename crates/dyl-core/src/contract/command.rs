@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use super::{CommandOp, DecodeMode, SeekMode, TrackKind, SCHEMA_VERSION};
+use super::{CommandOp, DecodeMode, SeekMode, SyncConfig, TrackKind, SCHEMA_VERSION};
 
 /// 命令统一信封。
 ///
@@ -114,6 +114,10 @@ pub enum Command {
     SeekChapter {
         index: u32,
     },
+    /// 设置 AV 同步参数。`config` 为 `None` 时恢复默认值，`Some` 时全量替换当前配置。
+    SetSyncConfig {
+        config: Option<SyncConfig>,
+    },
 }
 
 impl Command {
@@ -140,6 +144,7 @@ impl Command {
             Self::SetAudioDelay { .. } => CommandOp::SetAudioDelay,
             Self::SetAbLoop { .. } => CommandOp::SetAbLoop,
             Self::SeekChapter { .. } => CommandOp::SeekChapter,
+            Self::SetSyncConfig { .. } => CommandOp::SetSyncConfig,
         }
     }
 }

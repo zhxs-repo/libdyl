@@ -21,6 +21,7 @@ pub struct Snapshot {
     pub danmaku: DanmakuSnapshot,
     pub ab_loop: Option<AbLoop>,
     pub chapters: Vec<Chapter>,
+    pub sync_config: SyncConfig,
     pub surface: SurfaceSnapshot,
     pub stats: StatsSnapshot,
     pub last_error: Option<SnapshotError>,
@@ -127,6 +128,38 @@ pub struct SnapshotError {
     pub code_num: i32,
     pub message: String,
 }
+/// AV 同步参数。所有字段都有合理默认值，与硬编码时期行为一致。
+///
+/// 通过 `Command::SetSyncConfig` 运行时调整；`None` 字段表示"沿用当前值"。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SyncConfig {
+    /// 帧落后主时钟超过此阈值（秒）时丢弃该帧。默认 0.1（100ms）。
+    pub max_sync_threshold: f64,
+    /// 连续丢帧超过此数时强制显示一帧，打破死亡螺旋。默认 5。
+    pub max_consecutive_drops: u32,
+    /// 帧与主时钟漂移超过此值（秒）时强制重新同步。默认 2.0。
+    pub max_drift_secs: f64,
+    /// 音频读数超过此时长（毫秒）未推进即视为设备停摆。默认 500。
+    pub gate_max_age_ms: u64,
+    /// 音频读数倒退超过此幅度（秒）才算回退；更小的是正常抖动。默认 0.05。
+    pub gate_regression_tolerance: f64,
+    /// 地板余量（秒）：ring buffer 最多积压约 1 秒未播采样。默认 1.0。
+    pub gate_floor_slack: f64,
+}
+
+impl Default for SyncConfig {
+    fn default() -> Self {
+        Self {
+            max_sync_threshold: 0.1,
+            max_consecutive_drops: 5,
+            max_drift_secs: 2.0,
+            gate_max_age_ms: 500,
+            gate_regression_tolerance: 0.05,
+            gate_floor_slack: 1.0,
+        }
+    }
+}
+
 /// AB 循环区间。播放到 `b_ms` 时自动跳回 `a_ms`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AbLoop {

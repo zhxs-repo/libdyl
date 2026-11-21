@@ -13,6 +13,29 @@ use std::sync::Arc;
 // TTC 提取逻辑上移至 dyl-render 共用（字幕引擎同样需要）
 pub use dyl_render::font_util::extract_font_from_ttc;
 
+/// 使用 ab_glyph 精确量测文本宽度（像素）
+///
+/// 遍历每个字符的 `h_advance`（字体前进宽度），累加得到与实际渲染一致的文本宽度。
+/// 字体解析失败时回退到 DFM+ 启发式估算（`measure_text_width * 1.15`）。
+///
+/// 与 `rasterize_and_pack_text` 中 `pen_x` 的累加逻辑完全一致：同一个 `h_advance`，
+/// 因此布局碰撞检测用的宽度 = 实际渲染宽度，不再有启发式偏差。
+pub fn measure_text_with_font(font_data: &[u8], text: &str, font_size: f32) -> f32 {
+    let font = match FontRef::try_from_slice(font_data) {
+        Ok(f) => f,
+        Err(_) => {
+            return crate::dfm_core::model::measure_text_width(text, font_size) * 1.15;
+        }
+    };
+    let scale = PxScale::from(font_size);
+    let scaled = font.as_scaled(scale);
+    let mut width = 0.0f32;
+    for ch in text.chars() {
+        width += scaled.h_advance(scaled.glyph_id(ch));
+    }
+    width
+}
+
 /// Atlas 固定宽度（像素）
 const ATLAS_WIDTH: u32 = 2048;
 /// Atlas 初始高度（像素）
@@ -995,5 +1018,91 @@ mod tests {
         let plan = RenderPlan::empty();
         assert!(plan.is_empty());
         assert!(plan.atlas.is_none());
+    }
+
+    /// 从系统载入一个可用的中文字体（缺字体时返回 None 让测试跳过）
+    #[cfg(windows)]
+    fn load_test_font() -> Option<Vec<u8>> {
+        let fonts_dir = std::env::var("WINDIR")
+            .map(|w| format!("{w}\\Fonts"))
+            .unwrap_or_else(|_| "C:\\Windows\\Fonts".into());
+        for name in ["msyh.ttc", "simhei.ttf", "simsun.ttc", "segoeui.ttf"] {
+            let p = std::path::Path::new(&fonts_dir).join(name);
+            if let Ok(data) = std::fs::read(&p) {
+                return Some(
+                    dyl_render::font_util::extract_ttc_preferred(
+                        &data,
+                        dyl_render::font_util::CJK_SC_PREFER,
+                    )
+                    .map(|f| f.data)
+                    .unwrap_or(data),
+                );
+            }
+        }
+        None
+    }
+
+    #[cfg(not(windows))]
+    fn load_test_font() -> Option<Vec<u8>> {
+        None
+    }
+
+    #[test]
+    fn measure_text_with_font_falls_back_on_bad_font() {
+        let bad_font = [0u8; 16];
+        let exact = measure_text_with_font(&bad_font, "hello", 25.0);
+        let heuristic = crate::dfm_core::model::measure_text_width("hello", 25.0) * 1.15;
+        assert!(
+            (exact - heuristic).abs() < 0.01,
+            "bad font should fall back to heuristic, got exact={exact}, heuristic={heuristic}"
+        );
+    }
+
+    #[test]
+    fn measure_text_with_font_matches_rasterize_pen_x() {
+        let Some(font) = load_test_font() else {
+            eprintln!("skip: no system font available");
+            return;
+        };
+        let text = "弹幕测试hello";
+        let font_size = 25.0f32;
+
+        let measured = measure_text_with_font(&font, text, font_size);
+
+        let mut rasterizer = TextRasterizer::new();
+        let mut atlas = GlyphAtlas::new();
+        let placements = rasterizer.rasterize_and_pack_text(&font, text, font_size, &mut atlas);
+        let pen_x_final = placements.last().map(|p| p.pen_x).unwrap_or(0.0)
+            + placements
+                .last()
+                .map(|_p| {
+                    let font = FontRef::try_from_slice(&font).unwrap();
+                    let scaled = font.as_scaled(PxScale::from(font_size));
+                    scaled.h_advance(scaled.glyph_id(text.chars().last().unwrap()))
+                })
+                .unwrap_or(0.0);
+
+        assert!(
+            (measured - pen_x_final).abs() < 0.5,
+            "measure_text_with_font ({measured}) must match rasterize pen_x ({pen_x_final})"
+        );
+    }
+
+    #[test]
+    fn measure_text_with_font_differs_from_heuristic() {
+        let Some(font) = load_test_font() else {
+            eprintln!("skip: no system font available");
+            return;
+        };
+        let text = "弹幕测试hello";
+        let font_size = 25.0f32;
+
+        let exact = measure_text_with_font(&font, text, font_size);
+        let heuristic = crate::dfm_core::model::measure_text_width(text, font_size) * 1.15;
+
+        assert_ne!(
+            exact, heuristic,
+            "exact measurement should differ from heuristic (exact={exact}, heuristic={heuristic})"
+        );
     }
 }

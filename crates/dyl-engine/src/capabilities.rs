@@ -174,16 +174,13 @@ mod tests {
     fn supported_surface_kinds_matches_the_platform_expectation() {
         let caps = capabilities();
         let expected = match std::env::consts::OS {
-            "windows" => Some(SurfaceKind::WindowsHwnd),
-            "macos" => Some(SurfaceKind::MacosNsview),
-            "linux" => Some(SurfaceKind::X11Window),
-            "android" => Some(SurfaceKind::AndroidNativeWindow),
-            _ => None,
+            "windows" => vec![SurfaceKind::WindowsHwnd],
+            "macos" => vec![SurfaceKind::MacosNsview],
+            "linux" => vec![SurfaceKind::X11Window, SurfaceKind::WaylandSurface],
+            "android" => vec![SurfaceKind::AndroidNativeWindow],
+            _ => vec![],
         };
-        match expected {
-            Some(kind) => assert_eq!(caps.presentation.surface_kinds, vec![kind]),
-            None => assert!(caps.presentation.surface_kinds.is_empty()),
-        }
+        assert_eq!(caps.presentation.surface_kinds, expected);
     }
 
     #[test]

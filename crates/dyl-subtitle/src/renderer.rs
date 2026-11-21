@@ -9,7 +9,10 @@
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicI64, Ordering};
 
-use crate::ass::{eval_fade, eval_move, Alignment, AssEvent, AssStyle, AssTags};
+use crate::ass::{
+    eval_animation_progress, eval_fade, eval_move, Alignment, AssAnimation, AssEvent, AssStyle,
+    AssTags,
+};
 use crate::fonts::{covers, FontLibrary};
 use crate::types::{SubtitleConfig, SubtitleEvent};
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
@@ -54,6 +57,43 @@ pub struct SubtitleState {
     pub external_source: bool,
 }
 
+/// 对 `base` 应用 `\t` 动画插值，返回带动画覆盖的 `BlockSpec`
+fn apply_animation_override(
+    animations: &[AssAnimation],
+    pts: f64,
+    ev: &AssEvent,
+    base: BlockSpec,
+) -> BlockSpec {
+    let o = eval_animation_progress(
+        animations,
+        pts,
+        ev.base.start_time,
+        ev.base.end_time,
+        base.font_size,
+        base.colour,
+        base.outline_colour,
+        base.outline,
+        base.shadow,
+    );
+    let mut b = base;
+    if let Some(fs) = o.font_size {
+        b.font_size = fs;
+    }
+    if let Some(c) = o.color {
+        b.colour = c;
+    }
+    if let Some(oc) = o.outline_colour {
+        b.outline_colour = oc;
+    }
+    if let Some(bd) = o.border {
+        b.outline = bd;
+    }
+    if let Some(s) = o.shadow {
+        b.shadow = s;
+    }
+    b
+}
+
 /// 缓存的纹理
 struct CachedTexture {
     texture: wgpu::Texture,
@@ -89,7 +129,10 @@ impl BlockSpec {
     fn resolve(style: &AssStyle, tags: &AssTags, text: String, default_size: f32) -> Self {
         Self {
             text,
-            font_name: style.font_name.clone(),
+            font_name: tags
+                .font_name
+                .clone()
+                .unwrap_or_else(|| style.font_name.clone()),
             font_size: tags
                 .font_size
                 .or(if style.font_size > 0.0 {
@@ -428,9 +471,9 @@ impl SubtitleEngine {
         let default = self.config_default_style();
         let style = file_style.unwrap_or(&default);
 
-        // 整条字幕的外观：样式表 + 折叠后的覆盖标签
+        // 整条字幕的外观：样式表 + 折叠后的覆盖标签（不含动画）
         let default_size = self.config.default_font_size as f32;
-        let block = BlockSpec::resolve(style, &tags, String::new(), default_size);
+        let block_base = BlockSpec::resolve(style, &tags, String::new(), default_size);
         let align = tags.alignment.unwrap_or(style.alignment);
 
         // 行内 `{\r样式名}`：按行确定样式，外观真的不同的行才逐行光栅化
@@ -443,17 +486,40 @@ impl SubtitleEngine {
             .find(|name| name.eq_ignore_ascii_case("Default"))
             .map(String::as_str)
             .unwrap_or(ev.base.style.as_str());
-        let lines: Vec<BlockSpec> = ev
-            .lines(reset_target)
-            .into_iter()
+        let ass_lines = ev.lines(reset_target);
+        let line_bases: Vec<BlockSpec> = ass_lines
+            .iter()
             .map(|line| {
-                // 行样式查不到时退回事件自己的样式（与整条字幕的解析一致）
                 let line_style = state.styles.get(&line.style).unwrap_or(style);
-                BlockSpec::resolve(line_style, &line.tags, line.text, default_size)
+                BlockSpec::resolve(line_style, &line.tags, line.text.clone(), default_size)
             })
             .collect();
         // 各行外观与整条字幕一致 → 留空，走单张位图的老路径（逐像素不变）
-        let mixed = lines.len() > 1 && !lines.iter().all(|line| line.looks_same(&block));
+        // 用静态外观（不含动画）做判断，使 mixed 标志跨帧稳定
+        let mixed =
+            line_bases.len() > 1 && !line_bases.iter().all(|line| line.looks_same(&block_base));
+
+        // \t 动画插值：对基础外观逐属性链式插值，进度量化到 1/16 步长
+        let block = if !tags.animations.is_empty() {
+            apply_animation_override(&tags.animations, pts, ev, block_base)
+        } else {
+            block_base
+        };
+
+        let lines: Vec<BlockSpec> = if mixed {
+            line_bases
+                .into_iter()
+                .map(|line_base| {
+                    if !tags.animations.is_empty() {
+                        apply_animation_override(&tags.animations, pts, ev, line_base)
+                    } else {
+                        line_base
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         // 边距：事件字段 > 样式 > config 默认（0 视为未设置）
         let pick_margin = |ev_m: f32, st_m: f32, cfg_default: f32| -> f32 {
@@ -2481,5 +2547,286 @@ Dialogue: 0,0:00:01.00,0:00:05.00,Default,,0,0,0,,回退字体测试
             w <= 2048 && h <= 2048,
             "bitmap {w}x{h} exceeds texture limit"
         );
+    }
+
+    // ── \t 动画过渡集成测试 ──────────────────────────────────────
+
+    /// \t 动画在 make_item 中插值：字号从 20 渐变到 48
+    #[test]
+    fn test_t_animation_fs_interp_in_make_item() {
+        let doc = ass(r#"[Script Info]
+PlayResX: 1920
+PlayResY: 1080
+
+[V4+ Styles]
+Format: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,OutlineColour,BackColour,Bold,Italic,Underline,StrikeOut,ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,Alignment,MarginL,MarginR,MarginV,Encoding
+Style: Default,Arial,20,&H00FFFFFF,0,0,0,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:10.00,0:00:20.00,Default,,0,0,0,,{\t(0,1000,\fs48)}animate
+"#);
+        let mut engine = engine_with_doc(doc);
+
+        // 10.0s：动画开始前 → 基础字号 20
+        engine.update(10.0);
+        assert_eq!(engine.active_items[0].font_size, 20.0);
+
+        // 10.5s：动画中点 → 量化到 8/16=0.5 → 20 + (48-20)*0.5 = 34
+        engine.update(10.5);
+        assert_eq!(engine.active_items[0].font_size, 34.0);
+
+        // 11.0s：动画结束 → 字号 48
+        engine.update(11.0);
+        assert_eq!(engine.active_items[0].font_size, 48.0);
+
+        // 15.0s：动画结束后 → 字号保持 48
+        engine.update(15.0);
+        assert_eq!(engine.active_items[0].font_size, 48.0);
+    }
+
+    /// \t 动画颜色过渡
+    #[test]
+    fn test_t_animation_color_interp_in_make_item() {
+        let doc = ass(r#"[Script Info]
+PlayResX: 1920
+PlayResY: 1080
+
+[V4+ Styles]
+Format: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,OutlineColour,BackColour,Bold,Italic,Underline,StrikeOut,ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,Alignment,MarginL,MarginR,MarginV,Encoding
+Style: Default,Arial,40,&H00FFFFFF,0,0,0,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:10.00,0:00:20.00,Default,,0,0,0,,{\t(0,1000,\c&H0000FF&)}color
+"#);
+        let mut engine = engine_with_doc(doc);
+
+        // 10.0s：动画开始前 → 白色
+        engine.update(10.0);
+        assert_eq!(engine.active_items[0].colour, [1.0, 1.0, 1.0, 1.0]);
+
+        // 10.5s：动画中点 → 白红混合
+        engine.update(10.5);
+        let c = engine.active_items[0].colour;
+        assert!(
+            (c[0] - 1.0).abs() < 0.01,
+            "red: base=1 target=1, got {}",
+            c[0]
+        );
+        assert!(
+            (c[1] - 0.5).abs() < 0.01,
+            "green: base=1 target=0, got {}",
+            c[1]
+        );
+        assert!(
+            (c[2] - 0.5).abs() < 0.01,
+            "blue: base=1 target=0, got {}",
+            c[2]
+        );
+
+        // 11.0s：动画结束 → 红色
+        engine.update(11.0);
+        assert_eq!(engine.active_items[0].colour, [1.0, 0.0, 0.0, 1.0]);
+    }
+
+    /// \t 动画链式过渡：fs20 → fs48 → fs20
+    #[test]
+    fn test_t_animation_chained_in_make_item() {
+        let doc = ass(r#"[Script Info]
+PlayResX: 1920
+PlayResY: 1080
+
+[V4+ Styles]
+Format: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,OutlineColour,BackColour,Bold,Italic,Underline,StrikeOut,ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,Alignment,MarginL,MarginR,MarginV,Encoding
+Style: Default,Arial,20,&H00FFFFFF,0,0,0,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:10.00,0:00:20.00,Default,,0,0,0,,{\t(0,1000,\fs48)\t(1000,2000,\fs20)}chain
+"#);
+        let mut engine = engine_with_doc(doc);
+
+        // 10.0s：动画开始前 → 基础字号 20
+        engine.update(10.0);
+        assert_eq!(engine.active_items[0].font_size, 20.0);
+
+        // 10.5s：第一段动画中点 → 34
+        engine.update(10.5);
+        assert_eq!(engine.active_items[0].font_size, 34.0);
+
+        // 11.0s：第一段动画结束 → 48
+        engine.update(11.0);
+        assert_eq!(engine.active_items[0].font_size, 48.0);
+
+        // 11.5s：第二段动画中点 → 48 + (20-48)*0.5 = 34
+        engine.update(11.5);
+        assert_eq!(engine.active_items[0].font_size, 34.0);
+
+        // 12.0s：第二段动画结束 → 20
+        engine.update(12.0);
+        assert_eq!(engine.active_items[0].font_size, 20.0);
+    }
+
+    /// \t 动画与 \move 共存：位置和字号同时变化
+    #[test]
+    fn test_t_animation_with_move() {
+        let doc = ass(r#"[Script Info]
+PlayResX: 1920
+PlayResY: 1080
+
+[V4+ Styles]
+Format: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,OutlineColour,BackColour,Bold,Italic,Underline,StrikeOut,ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,Alignment,MarginL,MarginR,MarginV,Encoding
+Style: Default,Arial,20,&H00FFFFFF,0,0,0,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:10.00,0:00:20.00,Default,,0,0,0,,{\move(100,100,500,100)\t(0,1000,\fs48)}combo
+"#);
+        let mut engine = engine_with_doc(doc);
+
+        // 10.5s：move u=500/10000=0.05 → x=120; t u=0.5 → fs=20+(48-20)*0.5=34
+        engine.update(10.5);
+        let item = &engine.active_items[0];
+        assert_eq!(item.anchor, (120.0, 100.0));
+        assert_eq!(item.font_size, 34.0);
+
+        // 11.0s：move u=1000/10000=0.1 → x=140; t u=1.0 → fs=48
+        engine.update(11.0);
+        let item = &engine.active_items[0];
+        assert_eq!(item.anchor, (140.0, 100.0));
+        assert_eq!(item.font_size, 48.0);
+    }
+
+    /// \t 动画隐式时间：\t(\fs48) 从事件开始到结束
+    #[test]
+    fn test_t_animation_implicit_timing_in_make_item() {
+        let doc = ass(r#"[Script Info]
+PlayResX: 1920
+PlayResY: 1080
+
+[V4+ Styles]
+Format: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,OutlineColour,BackColour,Bold,Italic,Underline,StrikeOut,ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,Alignment,MarginL,MarginR,MarginV,Encoding
+Style: Default,Arial,20,&H00FFFFFF,0,0,0,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:10.00,0:00:20.00,Default,,0,0,0,,{\t(\fs48)}implicit
+"#);
+        let mut engine = engine_with_doc(doc);
+
+        // 事件时长 10s → 中点 15s → u=0.5 → fs = 20 + 28*0.5 = 34
+        engine.update(15.0);
+        assert_eq!(engine.active_items[0].font_size, 34.0);
+    }
+
+    /// 无 \t 动画时行为不变（回归保护）
+    #[test]
+    fn test_no_animation_unchanged_behavior() {
+        let doc = ass(r#"[Script Info]
+PlayResX: 1920
+PlayResY: 1080
+
+[V4+ Styles]
+Format: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,OutlineColour,BackColour,Bold,Italic,Underline,StrikeOut,ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,Alignment,MarginL,MarginR,MarginV,Encoding
+Style: Default,Arial,40,&H00FFFFFF,0,0,0,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:10.00,0:00:20.00,Default,,0,0,0,,{\fs40\pos(100,200)}plain
+"#);
+        let mut engine = engine_with_doc(doc);
+        engine.update(15.0);
+        let item = &engine.active_items[0];
+        assert_eq!(item.font_size, 40.0);
+        assert_eq!(item.anchor, (100.0, 200.0));
+    }
+
+    // ── \fn 行内字体切换集成测试 ────────────────────────────────
+
+    /// \fn 覆盖样式表的 Fontname
+    #[test]
+    fn test_fn_override_in_make_item() {
+        let doc = ass(r#"[Script Info]
+PlayResX: 1920
+PlayResY: 1080
+
+[V4+ Styles]
+Format: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,OutlineColour,BackColour,Bold,Italic,Underline,StrikeOut,ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,Alignment,MarginL,MarginR,MarginV,Encoding
+Style: Default,Arial,40,&H00FFFFFF,0,0,0,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:10.00,0:00:20.00,Default,,0,0,0,,{\fnGeorgia}switch
+"#);
+        let mut engine = engine_with_doc(doc);
+        engine.update(15.0);
+        let item = &engine.active_items[0];
+        assert_eq!(item.font_name, "Georgia");
+    }
+
+    /// 无 \fn 时 font_name 来自样式表
+    #[test]
+    fn test_no_fn_uses_style_font_name() {
+        let doc = ass(r#"[Script Info]
+PlayResX: 1920
+PlayResY: 1080
+
+[V4+ Styles]
+Format: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,OutlineColour,BackColour,Bold,Italic,Underline,StrikeOut,ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,Alignment,MarginL,MarginR,MarginV,Encoding
+Style: Default,Arial,40,&H00FFFFFF,0,0,0,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:10.00,0:00:20.00,Default,,0,0,0,,plain
+"#);
+        let mut engine = engine_with_doc(doc);
+        engine.update(15.0);
+        let item = &engine.active_items[0];
+        assert_eq!(item.font_name, "Arial");
+    }
+
+    /// \fn 与其他覆盖标签共存
+    #[test]
+    fn test_fn_with_other_tags() {
+        let doc = ass(r#"[Script Info]
+PlayResX: 1920
+PlayResY: 1080
+
+[V4+ Styles]
+Format: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,OutlineColour,BackColour,Bold,Italic,Underline,StrikeOut,ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,Alignment,MarginL,MarginR,MarginV,Encoding
+Style: Default,Arial,20,&H00FFFFFF,0,0,0,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:10.00,0:00:20.00,Default,,0,0,0,,{\fnGeorgia\fs48\c&H0000FF&}combo
+"#);
+        let mut engine = engine_with_doc(doc);
+        engine.update(15.0);
+        let item = &engine.active_items[0];
+        assert_eq!(item.font_name, "Georgia");
+        assert_eq!(item.font_size, 48.0);
+        assert_eq!(item.colour, [1.0, 0.0, 0.0, 1.0]);
+    }
+
+    /// \fn 跨行延续
+    #[test]
+    fn test_fn_continues_across_lines() {
+        let doc = ass(r#"[Script Info]
+PlayResX: 1920
+PlayResY: 1080
+
+[V4+ Styles]
+Format: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,OutlineColour,BackColour,Bold,Italic,Underline,StrikeOut,ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,Alignment,MarginL,MarginR,MarginV,Encoding
+Style: Default,Arial,40,&H00FFFFFF,0,0,0,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:10.00,0:00:20.00,Default,,0,0,0,,{\fnGeorgia}line1\Nline2
+"#);
+        let mut engine = engine_with_doc(doc);
+        engine.update(15.0);
+        let item = &engine.active_items[0];
+        assert_eq!(item.font_name, "Georgia");
     }
 }

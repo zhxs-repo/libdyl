@@ -235,6 +235,11 @@ impl Pipeline {
         self.avsync.set_audio_delay(delay_ms);
     }
 
+    /// 设置 AV 同步参数
+    pub fn set_sync_config(&self, config: &dyl_core::contract::SyncConfig) {
+        self.avsync.set_sync_config(config);
+    }
+
     /// 实际送给他音频输出的增益：静音时为 0，否则为音量的 0.0-1.0 形式
     pub fn effective_volume(&self) -> f32 {
         if self.is_muted() {

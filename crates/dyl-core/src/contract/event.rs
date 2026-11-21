@@ -3,7 +3,7 @@ use serde_json::Value;
 
 use super::{
     CommandOp, CommandStatus, DecodeMode, ErrorCode, ErrorInfo, MediaInfo, PlayerState, SeekMode,
-    StateChangeReason, SurfaceKind,
+    StateChangeReason, SurfaceKind, SyncConfig,
 };
 
 /// 事件统一信封：`{"schema":1,"seq":1,"type":"...","data":{...}}`。
@@ -67,6 +67,7 @@ pub struct SettingsChanged {
     pub audio_delay_ms: i64,
     pub danmaku_visible: bool,
     pub danmaku_opacity: u8,
+    pub sync_config: SyncConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

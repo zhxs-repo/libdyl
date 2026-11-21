@@ -15,6 +15,14 @@
   "danmaku": { "loaded": false, "visible": true, "opacity": 100, "count": 0, "source": null },
   "ab_loop": null,
   "chapters": [],
+  "sync_config": {
+    "max_sync_threshold": 0.1,
+    "max_consecutive_drops": 5,
+    "max_drift_secs": 2.0,
+    "gate_max_age_ms": 500,
+    "gate_regression_tolerance": 0.05,
+    "gate_floor_slack": 1.0
+  },
   "surface": { "status": "none", "kind": null, "width": 0, "height": 0, "scale_factor": 1.0 },
   "stats": { "rendered_frames": 0, "dropped_frames": 0 },
   "last_error": null

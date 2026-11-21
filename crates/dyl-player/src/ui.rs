@@ -23,6 +23,8 @@ pub struct UiState {
     pub stats_frames: u64,
     pub fullscreen: bool,
     pub show_help: bool,
+    /// FSR 1.0 上采样开关（默认关闭）
+    pub upscale_fsr: bool,
 }
 
 impl UiState {
@@ -37,6 +39,7 @@ impl UiState {
             stats_frames: 0,
             fullscreen: false,
             show_help: false,
+            upscale_fsr: false,
         }
     }
 
@@ -59,6 +62,8 @@ impl UiState {
 pub enum UiAction {
     Command(Command),
     ToggleFullscreen,
+    /// 切换 FSR 1.0 上采样开关
+    ToggleUpscale(bool),
     /// 换主题必须顺带请求一次重绘：暂停时没有下一帧，面板色会停在上一个主题。
     SetTheme(egui::ThemePreference),
 }
@@ -336,6 +341,13 @@ fn draw_controls(
 
         ui.separator();
         draw_decode_menu(ui, snapshot, hw_decode, actions);
+
+        ui.separator();
+        let mut upscale = state.upscale_fsr;
+        if ui.checkbox(&mut upscale, "FSR").changed() {
+            state.upscale_fsr = upscale;
+            actions.push(UiAction::ToggleUpscale(upscale));
+        }
 
         ui.separator();
         let theme = ui.ctx().options(|options| options.theme_preference);

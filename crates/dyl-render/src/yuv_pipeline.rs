@@ -73,6 +73,60 @@ pub(crate) fn color_params_bytes(
     bytes
 }
 
+/// 用已有的 bind group layout 创建一条 YUV→RGB pipeline，目标格式可指定。
+///
+/// FSR 路径的 YUV→src pass 写入 `Rgba16Float` 中间纹理，与直写 swapchain 的
+/// `surface_format` 不同，必须用匹配的 pipeline，否则 wgpu 校验失败。
+pub(crate) fn create_yuv_pipeline(
+    device: &wgpu::Device,
+    bind_group_layout: &wgpu::BindGroupLayout,
+    target_format: wgpu::TextureFormat,
+    label: &str,
+) -> wgpu::RenderPipeline {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(label),
+        source: wgpu::ShaderSource::Wgsl(include_str!("shader/yuv_to_rgb.wgsl").into()),
+    });
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some(label),
+        bind_group_layouts: &[Some(bind_group_layout)],
+        immediate_size: 0,
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(&pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            buffers: &[],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: target_format,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleStrip,
+            strip_index_format: None,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: None,
+            polygon_mode: wgpu::PolygonMode::Fill,
+            unclipped_depth: false,
+            conservative: false,
+        },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
 /// 构建 YUV 渲染所需的管线、绑定组与纹理。
 ///
 /// `label_prefix` 用于区分调试标签来源（如 "ext"），空串则不加前缀。
@@ -89,6 +143,7 @@ pub(crate) fn setup_yuv_pipeline(
     wgpu::Texture,
     wgpu::Texture,
     wgpu::Buffer,
+    wgpu::BindGroupLayout,
 ) {
     let lbl = |name: &str| -> String {
         if label_prefix.is_empty() {
@@ -97,11 +152,6 @@ pub(crate) fn setup_yuv_pipeline(
             format!("{label_prefix}_{name}")
         }
     };
-
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some(&lbl("yuv_to_rgb")),
-        source: wgpu::ShaderSource::Wgsl(include_str!("shader/yuv_to_rgb.wgsl").into()),
-    });
 
     let y_texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some(&lbl("y_texture")),
@@ -210,50 +260,20 @@ pub(crate) fn setup_yuv_pipeline(
             },
         ],
     });
-    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some(&lbl("yuv_pipeline_layout")),
-        bind_group_layouts: &[Some(&bind_group_layout)],
-        immediate_size: 0,
-    });
-    let render_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some(&lbl("yuv_render_pipeline")),
-        layout: Some(&pipeline_layout),
-        vertex: wgpu::VertexState {
-            module: &shader,
-            entry_point: Some("vs_main"),
-            buffers: &[],
-            compilation_options: Default::default(),
-        },
-        fragment: Some(wgpu::FragmentState {
-            module: &shader,
-            entry_point: Some("fs_main"),
-            targets: &[Some(wgpu::ColorTargetState {
-                format: surface_format,
-                blend: None,
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-            compilation_options: Default::default(),
-        }),
-        primitive: wgpu::PrimitiveState {
-            topology: wgpu::PrimitiveTopology::TriangleStrip,
-            strip_index_format: None,
-            front_face: wgpu::FrontFace::Ccw,
-            cull_mode: None,
-            polygon_mode: wgpu::PolygonMode::Fill,
-            unclipped_depth: false,
-            conservative: false,
-        },
-        depth_stencil: None,
-        multisample: wgpu::MultisampleState::default(),
-        multiview_mask: None,
-        cache: None,
-    });
+
+    let render_pipeline = create_yuv_pipeline(
+        device,
+        &bind_group_layout,
+        surface_format,
+        &lbl("yuv_render_pipeline"),
+    );
     (
         render_pipeline,
         bind_group,
         y_texture,
         uv_texture,
         color_buffer,
+        bind_group_layout,
     )
 }
 
@@ -473,7 +493,7 @@ mod tests {
         fn render(hdr: HdrTarget) -> Vec<u8> {
             let (device, queue) = gpu().expect("此测试需要可用的 GPU 适配器");
 
-            let (pipeline, bind_group, y_tex, uv_tex, params) =
+            let (pipeline, bind_group, y_tex, uv_tex, params, _bgl) =
                 setup_yuv_pipeline(&device, wgpu::TextureFormat::Rgba8Unorm, W, 1, "tone_curve");
             let _ = &uv_tex;
 

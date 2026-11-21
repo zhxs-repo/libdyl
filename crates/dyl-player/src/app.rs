@@ -105,6 +105,7 @@ impl App {
         engine.set_host_frame_sink(sink);
 
         let mut ui = UiState::new();
+        ui.upscale_fsr = startup.upscale_fsr;
         if let Some(path) = &startup.video {
             ui.path_input = path.display().to_string();
         }
@@ -577,6 +578,21 @@ impl App {
             match action {
                 UiAction::Command(command) => self.send(command),
                 UiAction::ToggleFullscreen => self.toggle_fullscreen(&window),
+                UiAction::ToggleUpscale(enabled) => {
+                    self.upscale_fsr = enabled;
+                    if let Some(gpu) = self.gpu.as_mut() {
+                        if enabled {
+                            gpu.compositor.set_upscale(dyl_render::UpscaleConfig {
+                                upscaler: dyl_render::Upscaler::Fsr1,
+                                ..Default::default()
+                            });
+                        } else {
+                            gpu.compositor
+                                .set_upscale(dyl_render::UpscaleConfig::default());
+                        }
+                    }
+                    window.request_redraw();
+                }
                 UiAction::SetTheme(theme) => {
                     // 暂停/EOF 时没有下一帧，换主题必须主动重绘一次，
                     // 否则面板还停在上一个主题的配色。

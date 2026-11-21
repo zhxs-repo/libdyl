@@ -85,6 +85,9 @@ pub struct FrameCompositor {
     queue: wgpu::Queue,
     surface_format: wgpu::TextureFormat,
     render_pipeline: wgpu::RenderPipeline,
+    yuv_bind_group_layout: wgpu::BindGroupLayout,
+    /// YUV→RGB pipeline 目标格式为 Rgba16Float，供 FSR 的 YUV→src pass 使用
+    fsr_yuv_pipeline: wgpu::RenderPipeline,
     y_texture: wgpu::Texture,
     uv_texture: wgpu::Texture,
     bind_group: wgpu::BindGroup,
@@ -121,13 +124,27 @@ impl FrameCompositor {
         stats: Arc<OutputStats>,
     ) -> Self {
         // 1x1 占位纹理；真实尺寸在首帧上传时重建
-        let (render_pipeline, bind_group, y_texture, uv_texture, color_params) =
-            setup_yuv_pipeline(device, surface_format, 1, 1, "compositor");
+        let (
+            render_pipeline,
+            bind_group,
+            y_texture,
+            uv_texture,
+            color_params,
+            yuv_bind_group_layout,
+        ) = setup_yuv_pipeline(device, surface_format, 1, 1, "compositor");
+        let fsr_yuv_pipeline = crate::yuv_pipeline::create_yuv_pipeline(
+            device,
+            &yuv_bind_group_layout,
+            wgpu::TextureFormat::Rgba16Float,
+            "compositor_fsr_yuv",
+        );
         Self {
             device: device.clone(),
             queue: queue.clone(),
             surface_format,
             render_pipeline,
+            yuv_bind_group_layout,
+            fsr_yuv_pipeline,
             y_texture,
             uv_texture,
             bind_group,
@@ -311,7 +328,7 @@ impl FrameCompositor {
         if frame.width != self.video_width || frame.height != self.video_height {
             self.video_width = frame.width;
             self.video_height = frame.height;
-            let (pipeline, bg, yt, uvt, cp) = setup_yuv_pipeline(
+            let (pipeline, bg, yt, uvt, cp, bgl) = setup_yuv_pipeline(
                 &self.device,
                 self.surface_format,
                 frame.width,
@@ -323,6 +340,13 @@ impl FrameCompositor {
             self.y_texture = yt;
             self.uv_texture = uvt;
             self.color_params = cp;
+            self.yuv_bind_group_layout = bgl;
+            self.fsr_yuv_pipeline = crate::yuv_pipeline::create_yuv_pipeline(
+                &self.device,
+                &self.yuv_bind_group_layout,
+                wgpu::TextureFormat::Rgba16Float,
+                "compositor_fsr_yuv",
+            );
         }
         // 显示尺寸可能只随 SAR 变化（编码尺寸不变），每次上帧都同步
         self.display_width = if frame.display_width > 0 {
@@ -459,7 +483,7 @@ impl FrameCompositor {
                 &self.queue,
                 encoder,
                 view,
-                &self.render_pipeline,
+                &self.fsr_yuv_pipeline,
                 &self.bind_group,
                 (self.video_width, self.video_height),
                 rect,

@@ -125,6 +125,10 @@ struct ExtRenderState {
     vsync_locked: bool,
     /// 宿主窗口 DPR，随 `OverlayArea` 交给叠加层（弹幕的固定参考字号要乘它）
     scale_factor: f32,
+    /// 与提交线程共享的 surface attached 标志
+    surface_attached: Arc<AtomicBool>,
+    /// 与提交线程共享的 surface lost 标志（present_frame 写，take_surface_lost 读）
+    surface_lost: Arc<AtomicBool>,
 }
 
 impl ExtRenderState {
@@ -134,6 +138,8 @@ impl ExtRenderState {
         stats: Arc<OutputStats>,
         overlay_clock: Arc<OverlayClock>,
         frame_ceiling: &AtomicU32,
+        surface_attached: Arc<AtomicBool>,
+        surface_lost: Arc<AtomicBool>,
     ) -> std::result::Result<Self, String> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::all(),
@@ -196,6 +202,8 @@ impl ExtRenderState {
             frame_period: EXT_FALLBACK_FRAME_PERIOD,
             vsync_locked,
             scale_factor: handle.scale_factor,
+            surface_attached,
+            surface_lost,
         })
     }
 
@@ -347,6 +355,8 @@ impl ExtRenderState {
             }
             wgpu::CurrentSurfaceTexture::Lost => {
                 tracing::error!("ExternalRenderer: GPU surface lost");
+                self.surface_lost.store(true, Ordering::Release);
+                self.surface_attached.store(false, Ordering::Release);
                 return;
             }
             wgpu::CurrentSurfaceTexture::Timeout
@@ -392,11 +402,18 @@ fn ext_render_loop(
     stats: Arc<OutputStats>,
     overlay_clock: Arc<OverlayClock>,
     surface_attached: Arc<AtomicBool>,
+    surface_lost: Arc<AtomicBool>,
     frame_ceiling: Arc<AtomicU32>,
 ) {
     // 创建初始渲染状态
-    let mut state = match ExtRenderState::new(&initial_handle, stats, overlay_clock, &frame_ceiling)
-    {
+    let mut state = match ExtRenderState::new(
+        &initial_handle,
+        stats,
+        overlay_clock,
+        &frame_ceiling,
+        Arc::clone(&surface_attached),
+        Arc::clone(&surface_lost),
+    ) {
         Ok(s) => {
             let _ = ready_tx.send(Ok(()));
             s
@@ -408,7 +425,7 @@ fn ext_render_loop(
         }
     };
 
-    surface_attached.store(true, Ordering::Release);
+    state.surface_attached.store(true, Ordering::Release);
     tracing::info!("ExternalRenderer: render thread started");
 
     let mut next_tick = Instant::now();
@@ -430,7 +447,7 @@ fn ext_render_loop(
                 Ok(ExtCmd::DetachSurface(ack)) => {
                     tracing::info!("ExternalRenderer: detaching surface");
                     state.detach_surface();
-                    surface_attached.store(false, Ordering::Release);
+                    state.surface_attached.store(false, Ordering::Release);
                     let _ = ack.send(Ok(()));
                 }
                 Ok(ExtCmd::ResizeSurface { width, height, ack }) => {
@@ -522,7 +539,7 @@ fn ext_render_loop(
 
     // 线程退出前归还原生窗口引用，避免 Surface 晚于宿主窗口销毁
     state.detach_surface();
-    surface_attached.store(false, Ordering::Release);
+    state.surface_attached.store(false, Ordering::Release);
     tracing::info!("ExternalRenderer: render thread exiting");
 }
 
@@ -548,6 +565,8 @@ pub struct ExternalRenderer {
     render_thread: Option<std::thread::JoinHandle<()>>,
     /// 当前是否有有效的 Surface attached
     surface_attached: Arc<AtomicBool>,
+    /// Surface 因 GPU 设备移除/窗口销毁等丢失（present_frame 写，take_surface_lost 读）
+    surface_lost: Arc<AtomicBool>,
     /// 渲染统计：与渲染线程共享同一份原子计数
     stats: Arc<OutputStats>,
     /// 叠加层挂钟时钟：本结构按上屏帧锚定，渲染线程按挂钟外推
@@ -569,6 +588,7 @@ impl ExternalRenderer {
             ctrl_tx: None,
             render_thread: None,
             surface_attached: Arc::new(AtomicBool::new(false)),
+            surface_lost: Arc::new(AtomicBool::new(false)),
             stats: Arc::new(OutputStats::new()),
             overlay_clock: Arc::new(OverlayClock::new()),
             frame_ceiling: Arc::new(AtomicU32::new(0)),
@@ -594,6 +614,7 @@ impl ExternalRenderer {
         let (ctrl_tx, ctrl_rx) = mpsc::channel::<ExtCmd>();
         let (ready_tx, ready_rx) = mpsc::channel();
         let surface_attached = Arc::clone(&self.surface_attached);
+        let surface_lost = Arc::clone(&self.surface_lost);
         let stats = Arc::clone(&self.stats);
         let overlay_clock = Arc::clone(&self.overlay_clock);
         let frame_ceiling = Arc::clone(&self.frame_ceiling);
@@ -609,6 +630,7 @@ impl ExternalRenderer {
                     stats,
                     overlay_clock,
                     surface_attached,
+                    surface_lost,
                     frame_ceiling,
                 );
             })
@@ -730,6 +752,10 @@ impl VideoOutput for ExternalRenderer {
         } else {
             tracing::warn!("VideoOutput::set_overlays: not initialized, overlays dropped");
         }
+    }
+
+    fn take_surface_lost(&mut self) -> bool {
+        self.surface_lost.swap(false, Ordering::AcqRel)
     }
 }
 
