@@ -116,6 +116,8 @@ cd "$SRC"
     --enable-static \
     --disable-shared \
     --enable-pic \
+    --enable-jni \
+    --enable-mediacodec \
     --disable-programs \
     --disable-doc \
     --disable-devices \
@@ -139,7 +141,11 @@ patch_library_mak() {
     mak="$SRC/ffbuild/library.mak"
     [ -f "$mak" ] || { echo "error: $mak not found" >&2; exit 1; }
 
-    if grep -q 'dyl-android-rsp' "$mak"; then
+    # Already patched if the archive recipe already uses a response file. Detect
+    # the recipe itself, not a comment tag: the shared source tree may have been
+    # configured/patched by another project (e.g. a different `-rsp` tag), and
+    # relying on our own comment would wrongly fail here.
+    if grep -q '\$(AR) \$(ARFLAGS) \$(AR_O) @\$@.rsp' "$mak"; then
         echo "==> library.mak already patched"
         return 0
     fi

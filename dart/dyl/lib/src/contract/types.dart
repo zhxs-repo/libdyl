@@ -77,6 +77,20 @@ enum DecodeBackend {
       _enumFromWire(values, (v) => v.wire, wire, 'decode backend');
 }
 
+/// 空间上采样算法（默认 `off`）。
+enum Upscaler {
+  off('off'),
+  fsr1('fsr1'),
+  sgsr1('sgsr1');
+
+  const Upscaler(this.wire);
+
+  final String wire;
+
+  static Upscaler fromWire(String wire) =>
+      _enumFromWire(values, (v) => v.wire, wire, 'upscaler');
+}
+
 /// 命令 `op`。
 enum CommandOp {
   loadFile('load_file'),
@@ -99,7 +113,8 @@ enum CommandOp {
   setSubtitleDelay('set_subtitle_delay'),
   setAudioDelay('set_audio_delay'),
   setAbLoop('set_ab_loop'),
-  seekChapter('seek_chapter');
+  seekChapter('seek_chapter'),
+  setUpscale('set_upscale');
 
   const CommandOp(this.wire);
 

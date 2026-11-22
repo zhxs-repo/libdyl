@@ -15,7 +15,7 @@ use dyl_core::contract::{
     Command, CommandEnvelope, CommandOp, CommandStatus, Event, EventEnvelope, PlayerState, SeekMode,
 };
 use dyl_engine::{Engine, HostFrameSink, VideoFrame};
-use dyl_render::{OutputStats, FRAME_QUEUE_CAPACITY};
+use dyl_render::{OutputStats, Upscaler, FRAME_QUEUE_CAPACITY};
 use parking_lot::Mutex;
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, WindowEvent};
@@ -24,7 +24,7 @@ use winit::keyboard::{Key, NamedKey};
 use winit::window::{Fullscreen, Window, WindowId};
 
 use crate::gpu::GpuContext;
-use crate::ui::{self, UiAction, UiState};
+use crate::ui::{self, UiAction, UiState, PANEL_HIDE_DELAY};
 
 /// 内核 → shell 的唯一唤醒信号。主循环被唤醒后自己读快照，事件不携带状态。
 #[derive(Debug, Clone, Copy)]
@@ -37,8 +37,8 @@ pub struct Startup {
     pub subtitle: Option<PathBuf>,
     pub danmaku: Option<PathBuf>,
     pub autoplay: bool,
-    /// 开启 FSR 1.0 上采样（EASU + RCAS）
-    pub upscale_fsr: bool,
+    /// 上采样器选择
+    pub upscaler: Upscaler,
     /// HDR→SDR 的目标峰值亮度（nit）
     pub hdr_peak_nits: f32,
 }
@@ -86,8 +86,8 @@ pub struct App {
     egui_wake: Option<Instant>,
     /// 本构建是否实测可用硬件解码；为假时 shell 不摆解码菜单（`auto` 会被同步拒绝）
     hw_decode: bool,
-    /// 上采样开关与 HDR 目标峰值：启动时由命令行给定，建 GPU 时一次性下发
-    upscale_fsr: bool,
+    /// 上采样器与 HDR 目标峰值：启动时由命令行给定，建 GPU 时一次性下发
+    upscaler: Upscaler,
     hdr_peak_nits: f32,
 }
 
@@ -105,7 +105,7 @@ impl App {
         engine.set_host_frame_sink(sink);
 
         let mut ui = UiState::new();
-        ui.upscale_fsr = startup.upscale_fsr;
+        ui.upscaler = startup.upscaler;
         if let Some(path) = &startup.video {
             ui.path_input = path.display().to_string();
         }
@@ -113,7 +113,7 @@ impl App {
 
         Ok(Self {
             autoplay: startup.autoplay,
-            upscale_fsr: startup.upscale_fsr,
+            upscaler: startup.upscaler,
             hdr_peak_nits: startup.hdr_peak_nits,
             pending_subtitle: startup.subtitle.take(),
             pending_danmaku: startup.danmaku.take(),
@@ -228,10 +228,15 @@ impl App {
         match envelope.event {
             Event::StateChanged(change) => {
                 if change.to == PlayerState::Ready {
-                    // 外挂字幕/弹幕只能在 ready 之后加载
                     self.apply_pending_overlays();
                     if self.autoplay {
                         self.send(Command::Play);
+                    }
+                }
+                if change.to != PlayerState::Playing && !self.ui.panels_visible {
+                    self.ui.panels_visible = true;
+                    if let Some(window) = &self.window {
+                        window.set_cursor_visible(true);
                     }
                 }
             }
@@ -340,7 +345,7 @@ impl ApplicationHandler<UserEvent> for App {
             window.clone(),
             engine.host_output_handles(),
             engine.overlay_handles(),
-            self.upscale_fsr,
+            self.upscaler,
             self.hdr_peak_nits,
         ) {
             Ok(gpu) => gpu,
@@ -416,6 +421,16 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::DroppedFile(path) => self.handle_dropped(path),
+            WindowEvent::CursorMoved { .. } => {
+                self.ui.last_cursor_move = Instant::now();
+                if !self.ui.panels_visible {
+                    self.ui.panels_visible = true;
+                    if let Some(window) = self.window.as_ref() {
+                        window.set_cursor_visible(true);
+                    }
+                    window.request_redraw();
+                }
+            }
             WindowEvent::KeyboardInput { event, .. }
                 if event.state == ElementState::Pressed && !consumed =>
             {
@@ -456,7 +471,13 @@ impl ApplicationHandler<UserEvent> for App {
             .is_some();
 
         if playing && visible && !self.occluded {
-            // FIFO present 自己会阻塞到下一个 vblank，这里只负责持续排下一帧
+            if self.ui.panels_visible {
+                let idle = now.saturating_duration_since(self.ui.last_cursor_move);
+                if idle >= PANEL_HIDE_DELAY {
+                    self.ui.panels_visible = false;
+                    window.set_cursor_visible(false);
+                }
+            }
             window.request_redraw();
             event_loop.set_control_flow(ControlFlow::Wait);
             return;
@@ -578,18 +599,13 @@ impl App {
             match action {
                 UiAction::Command(command) => self.send(command),
                 UiAction::ToggleFullscreen => self.toggle_fullscreen(&window),
-                UiAction::ToggleUpscale(enabled) => {
-                    self.upscale_fsr = enabled;
+                UiAction::SetUpscaler(upscaler) => {
+                    self.upscaler = upscaler;
                     if let Some(gpu) = self.gpu.as_mut() {
-                        if enabled {
-                            gpu.compositor.set_upscale(dyl_render::UpscaleConfig {
-                                upscaler: dyl_render::Upscaler::Fsr1,
-                                ..Default::default()
-                            });
-                        } else {
-                            gpu.compositor
-                                .set_upscale(dyl_render::UpscaleConfig::default());
-                        }
+                        gpu.compositor.set_upscale(dyl_render::UpscaleConfig {
+                            upscaler,
+                            ..Default::default()
+                        });
                     }
                     window.request_redraw();
                 }

@@ -48,6 +48,8 @@ sealed class Command {
           bMs: json['b_ms'] == null ? null : _int(json['b_ms']),
         ),
       CommandOp.seekChapter => SeekChapterCommand(_int(json['index'])),
+      CommandOp.setUpscale =>
+        SetUpscaleCommand(Upscaler.fromWire(json['upscaler'] as String)),
     };
   }
 
@@ -328,6 +330,19 @@ class SeekChapterCommand extends Command {
 
   @override
   Map<String, dynamic> toJson() => {'op': op.wire, 'index': index};
+}
+
+/// 切换空间上采样算法。即时生效，不重开管线；默认 `off`。
+class SetUpscaleCommand extends Command {
+  const SetUpscaleCommand(this.upscaler);
+
+  final Upscaler upscaler;
+
+  @override
+  CommandOp get op => CommandOp.setUpscale;
+
+  @override
+  Map<String, dynamic> toJson() => {'op': op.wire, 'upscaler': upscaler.wire};
 }
 
 class CommandEnvelope {

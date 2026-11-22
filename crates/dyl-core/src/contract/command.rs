@@ -2,6 +2,16 @@ use serde::{Deserialize, Serialize};
 
 use super::{CommandOp, DecodeMode, SeekMode, SyncConfig, TrackKind, SCHEMA_VERSION};
 
+/// 空间上采样算法。默认 `off`（双线性）；`fsr1` / `sgsr1` 在显示矩形明显大于
+/// 视频尺寸时生效，与具体输出实现无关，故定义在契约层。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Upscaler {
+    Off,
+    Fsr1,
+    Sgsr1,
+}
+
 /// 命令统一信封。
 ///
 /// 序列化为扁平对象：`{"schema":1,"request_id":101,"op":"play"}`。
@@ -118,6 +128,10 @@ pub enum Command {
     SetSyncConfig {
         config: Option<SyncConfig>,
     },
+    /// 切换空间上采样算法。即时生效（下一帧），不重开管线；`off` 回到双线性。
+    SetUpscale {
+        upscaler: Upscaler,
+    },
 }
 
 impl Command {
@@ -145,6 +159,7 @@ impl Command {
             Self::SetAbLoop { .. } => CommandOp::SetAbLoop,
             Self::SeekChapter { .. } => CommandOp::SeekChapter,
             Self::SetSyncConfig { .. } => CommandOp::SetSyncConfig,
+            Self::SetUpscale { .. } => CommandOp::SetUpscale,
         }
     }
 }

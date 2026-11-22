@@ -32,6 +32,8 @@ const EXT_VSYNC_POLL_BUDGET: Duration = Duration::from_millis(4);
 enum ExtCmd {
     /// 替换 Overlay 栈
     SetOverlays(Vec<Box<dyn crate::overlay::Overlay>>),
+    /// 切换空间上采样算法（下一帧生效）
+    SetUpscale(crate::upscale::UpscaleConfig),
     /// 分离 Surface（Surface 被销毁）— ack 回传"原生窗口引用已释放"
     DetachSurface(AckTx),
     /// 调整 swapchain 尺寸（屏幕旋转 / 窗口缩放）
@@ -444,6 +446,14 @@ fn ext_render_loop(
                         state.render_tick();
                     }
                 }
+                Ok(ExtCmd::SetUpscale(cfg)) => {
+                    state.compositor.set_upscale(cfg);
+                    tracing::info!("ExternalRenderer: upscale set to {:?}", cfg.upscaler);
+                    // 暂停时没有下一帧，立即用当前帧重绘一次让切换可见
+                    if state.compositor.has_frame() && state.surface.is_some() {
+                        state.render_tick();
+                    }
+                }
                 Ok(ExtCmd::DetachSurface(ack)) => {
                     tracing::info!("ExternalRenderer: detaching surface");
                     state.detach_surface();
@@ -751,6 +761,16 @@ impl VideoOutput for ExternalRenderer {
             }
         } else {
             tracing::warn!("VideoOutput::set_overlays: not initialized, overlays dropped");
+        }
+    }
+
+    fn set_upscale(&mut self, cfg: crate::upscale::UpscaleConfig) {
+        if let Some(tx) = &self.ctrl_tx {
+            if let Err(e) = tx.send(ExtCmd::SetUpscale(cfg)) {
+                tracing::error!("VideoOutput::set_upscale FAILED: {}", e);
+            }
+        } else {
+            tracing::warn!("VideoOutput::set_upscale: not initialized, setting dropped");
         }
     }
 

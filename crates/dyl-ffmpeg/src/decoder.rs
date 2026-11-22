@@ -183,8 +183,11 @@ pub struct FfmpegVideoDecoder {
     conversion: Option<Conversion>,
     /// Packet/Frame 时间基 — 视频解码帧 PTS 直接沿用输入 Packet 的时间基
     pkt_timebase: ffmpeg_next::Rational,
-    /// 硬解方案；`None` = 这一路是软解
+    /// 硬解方案；`None` = 这一路是软解（GPU 设备路线，Windows 等）
     hw: Option<HwPlan>,
+    /// Android MediaCodec 硬解的设备名；`Some` = 这一路是 mediacodec 解码器，
+    /// 它直接输出 CPU 帧（不走 `hw` 的 GPU 回传）。快照据此报 `hardware`。
+    mediacodec_device: Option<String>,
     /// GPU 帧回传的落点，缓冲跨帧复用（见 `hwaccel::prepare_cpu_frame`）
     cpu_frame: ffmpeg_next::frame::Video,
     /// 当前输出通路是按哪一路"源格式 + 尺寸"配的；帧上一变就重建
@@ -205,6 +208,7 @@ impl FfmpegVideoDecoder {
             conversion: None,
             pkt_timebase: ffmpeg_next::Rational::new(0, 1),
             hw: None,
+            mediacodec_device: None,
             cpu_frame: ffmpeg_next::frame::Video::empty(),
             configured: None,
             fallback: FallbackWatch::new(None),
@@ -238,6 +242,60 @@ impl FfmpegVideoDecoder {
             kind: ffmpeg_next::codec::threading::Type::Frame,
             count: 0,
         });
+
+        // Android `Auto`：MediaCodec 是独立解码器（不是 GPU hwaccel），按名字打开，
+        // 无 surface 时直接输出 CPU 帧，不经过 `hwaccel::select` 的设备枚举。
+        // 任何一步失败（构建无该解码器 / open 报错）都静默回退到下面的软解路径，
+        // 与既有"硬解打开失败回退软解"的语义一致。`SoftwareOnly` 绝不尝试。
+        #[cfg(target_os = "android")]
+        if policy == Policy::Auto {
+            if let Some((name, device)) =
+                crate::capabilities::mediacodec_decoder_name(ctx.id()).map(|n| (n, n.to_string()))
+            {
+                let mc_ctx = ffmpeg_next::codec::Context::from_parameters(codec_parameters(&ctx)?)
+                    .map_err(|e| DylError::Decode(format!("mediacodec rebuild context: {e}")))?;
+                let mut mc_ctx = mc_ctx;
+                mc_ctx.set_threading(ffmpeg_next::codec::threading::Config {
+                    kind: ffmpeg_next::codec::threading::Type::Frame,
+                    count: 0,
+                });
+                match open_mediacodec(mc_ctx, name) {
+                    Ok(video) => {
+                        let open_source = (video.format(), video.width(), video.height());
+                        let (pixel_format, conversion) =
+                            configure_output(open_source.0, open_source.1, open_source.2)?;
+                        let pkt_timebase = video.packet_time_base();
+                        let fallback_parameters = Some(codec_parameters(&ctx)?);
+                        tracing::info!(
+                            "FfmpegVideoDecoder: Android MediaCodec {device} {}x{} {:?}",
+                            video.width(),
+                            video.height(),
+                            video.format()
+                        );
+                        return Ok(Self {
+                            decoder: Some(video),
+                            pixel_format,
+                            conversion,
+                            pkt_timebase,
+                            hw: None,
+                            mediacodec_device: Some(device),
+                            cpu_frame: ffmpeg_next::frame::Video::empty(),
+                            // mediacodec 输出的就是 CPU 帧但格式到首帧才定（NV12/YUV420P
+                            // 取决于设备），留 None 由首帧配对，避免打开时的猜测出错
+                            configured: None,
+                            fallback: FallbackWatch::new(fallback_parameters),
+                            await_key: false,
+                            fallback_fail_notified: false,
+                            notice: None,
+                        });
+                    }
+                    Err(e) => {
+                        tracing::warn!("MediaCodec `{name}` 打开失败（{e}），回退软件解码");
+                    }
+                }
+            }
+        }
+
         let mut plan = hwaccel::select(ffmpeg_next::ffi::AVCodecID::from(ctx.id()), policy);
         if let Some(plan) = plan.as_ref() {
             // SAFETY: 拿到的是本函数独占的 `Context` 的原始指针，且在打开解码器
@@ -312,6 +370,7 @@ impl FfmpegVideoDecoder {
             // 纯软解保持原样，打开时就定下，行为与接硬解之前逐字节一致
             configured: plan.is_none().then_some(open_source),
             hw: plan,
+            mediacodec_device: None,
             fallback: FallbackWatch::new(fallback_parameters),
             await_key: false,
             fallback_fail_notified: false,
@@ -366,14 +425,36 @@ fn open_software_av1(ctx: ffmpeg_next::codec::Context) -> Result<ffmpeg_next::de
         .map_err(|e| DylError::Decode(format!("open AV1 software decoder `{name}`: {e}")))
 }
 
+/// 用 Android MediaCodec 独立解码器打开上下文（无 surface → 直接输出 CPU 帧）。
+///
+/// 与 GPU 硬解（`HwPlan` + `av_hwframe_transfer_data`）不同：mediacodec 解码器在
+/// 不挂 surface 时走 `mediacodec_wrap_sw_buffer`，把 `getOutputBuffer` 的字节
+/// `memcpy` 到 `ff_get_buffer` 的 CPU 帧（YUV420P/NV12）。`hwcontext_mediacodec`
+/// 没有 `transfer_data`/`map` 不影响这条路径。MIX 2S 实测输出与软解逐字节一致。
+#[cfg(target_os = "android")]
+fn open_mediacodec(
+    ctx: ffmpeg_next::codec::Context,
+    name: &'static str,
+) -> Result<ffmpeg_next::decoder::Video> {
+    let codec = ffmpeg_next::codec::decoder::find_by_name(name)
+        .ok_or_else(|| DylError::NotSupported(format!("MediaCodec decoder `{name}` not built")))?;
+    tracing::info!("Android hardware decoder: {name}");
+    ctx.decoder()
+        .open_as(codec)
+        .and_then(|opened| opened.video())
+        .map_err(|e| DylError::Decode(format!("open MediaCodec decoder `{name}`: {e}")))
+}
+
 impl FfmpegVideoDecoder {
     /// 本次解码实际启用的硬件设备名；`None` 表示软解。
     ///
-    /// 只在 `HW_DEVICE_CTX` 可显式启用的平台上等于"帧真的来自 GPU"（Windows 实测
-    /// 路径）；`internal_only` 平台即便装上了方案，FFmpeg 仍可能自行落回软解，
-    /// 所以产品层只在已实测平台暴露硬解开关（见 `HW_DECODE_VERIFIED`）。
+    /// GPU 设备路线（Windows）报 `HwPlan` 的设备名；Android MediaCodec 路线报
+    /// mediacodec 解码器名（它输出 CPU 帧但确实由 OMX/Vulkan 硬解产生）。
     pub fn hardware_device(&self) -> Option<String> {
-        self.hw.as_ref().map(HwPlan::device_name)
+        self.hw
+            .as_ref()
+            .map(HwPlan::device_name)
+            .or_else(|| self.mediacodec_device.clone())
     }
 
     /// 运行时回退软解：用打开前保存的流参数重建上下文
@@ -390,6 +471,7 @@ impl FfmpegVideoDecoder {
             .hw
             .as_ref()
             .map(HwPlan::describe)
+            .or_else(|| self.mediacodec_device.clone())
             .unwrap_or_else(|| "hardware".into());
         let is_av1 = parameters.id() == ffmpeg_next::codec::Id::AV1;
         let mut fresh = ffmpeg_next::codec::Context::from_parameters(parameters)
@@ -415,6 +497,7 @@ impl FfmpegVideoDecoder {
         self.pkt_timebase = video.packet_time_base();
         self.decoder = Some(video);
         self.hw = None;
+        self.mediacodec_device = None;
         // 源格式随后端改变（P010LE → YUV420P10LE 等），首帧会重新配对输出通路
         self.configured = None;
         self.notice = Some(DecoderNotice {
@@ -618,7 +701,10 @@ impl VideoDecoder for FfmpegVideoDecoder {
     }
 
     fn hardware_device(&self) -> Option<String> {
-        self.hw.as_ref().map(HwPlan::device_name)
+        self.hw
+            .as_ref()
+            .map(HwPlan::device_name)
+            .or_else(|| self.mediacodec_device.clone())
     }
 
     fn take_notice(&mut self) -> Option<DecoderNotice> {

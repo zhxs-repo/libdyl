@@ -11,13 +11,32 @@ use crate::types::{AudioCodecId, SubtitleCodecId, VideoCodecId};
 
 /// `features.hw_decode` 的值：本构建的硬件解码是否已被产品路径实测。
 ///
-/// 目前只有 Windows：`d3d11va`/`d3d12va`/`dxva2` 都提供 `HW_DEVICE_CTX`，装上方案
-/// 就等于帧真的来自 GPU，`FfmpegVideoDecoder::hardware_device()` 报告的就是实际
-/// 后端。`internal_only` 平台（Linux vaapi 等）即便装上方案，FFmpeg 仍可能在第一次
-/// 解帧时自行落回软解，而解码器侧看不到那一步——在实测之前不能声称“硬解中”。
+/// - Windows：`d3d11va`/`d3d12va`/`dxva2` 提供 `HW_DEVICE_CTX`，装上方案就等于帧
+///   真的来自 GPU，经 `av_hwframe_transfer_data` 回传 CPU NV12。
+/// - Android：走**另一条路**——`h264_mediacodec`/`hevc_mediacodec` 独立解码器在无
+///   surface 时直接把 CPU YUV420P/NV12 交出来（`mediacodec_wrap_sw_buffer`），
+///   `hwcontext_mediacodec` 缺 `transfer_data`/`map` 不影响它。MIX 2S（Android 10,
+///   OMX.qcom.video.decoder.avc）实测硬解/软解 Y 平面逐字节一致（150/150 帧）。
+/// - `internal_only` 平台（Linux vaapi 等）即便装上方案，FFmpeg 仍可能在第一次
+///   解帧时自行落回软解，而解码器侧看不到那一步——在实测之前不能声称“硬解中”。
+///
 /// 为 `false` 时 `set_decode_mode {mode: auto}` 同步 `not_supported`，客户端不应
 /// 显示硬解开关。这是**已实测**标志，不是解码白名单。
-pub const HW_DECODE_VERIFIED: bool = cfg!(target_os = "windows");
+pub const HW_DECODE_VERIFIED: bool = cfg!(target_os = "windows") || cfg!(target_os = "android");
+
+/// Android `DecodeMode::Auto` 下按 codec 选的 MediaCodec 解码器名。
+///
+/// 只有 H.264/HEVC 在真机验收过（见 [`HW_DECODE_VERIFIED`]）；其它编码返回 `None`，
+/// `Auto` 对它们保持软解。名字与 `libavcodec/mediacodecdec.c` 的
+/// `DECLARE_MEDIACODEC_VDEC` 注册名一致（`short_name ++ "_mediacodec"`）。
+#[cfg(target_os = "android")]
+pub fn mediacodec_decoder_name(codec: ffmpeg_next::codec::Id) -> Option<&'static str> {
+    match codec {
+        ffmpeg_next::codec::Id::H264 => Some("h264_mediacodec"),
+        ffmpeg_next::codec::Id::HEVC => Some("hevc_mediacodec"),
+        _ => None,
+    }
+}
 
 /// 内核接受为 `load_file` **URL** 的协议（ADR-13）。本地路径不是 URL，
 /// 也不经过 scheme 分流，所以 `file` 不在表里：`file://` 这类 URL 会以

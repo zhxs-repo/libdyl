@@ -9,11 +9,12 @@ use dyl_core::contract::{
     Command, DecodeBackend, DecodeMode, DecodeSnapshot, PlayerState, SeekMode, Snapshot, TrackInfo,
     TrackKind,
 };
+use dyl_render::Upscaler;
 
 const STATUS_TTL: Duration = Duration::from_secs(6);
+pub const PANEL_HIDE_DELAY: Duration = Duration::from_secs(3);
 
 pub struct UiState {
-    /// 拖动进度条时的预览位置；松手后清空
     pub seek_preview_ms: Option<u64>,
     pub path_input: String,
     pub status: String,
@@ -23,8 +24,9 @@ pub struct UiState {
     pub stats_frames: u64,
     pub fullscreen: bool,
     pub show_help: bool,
-    /// FSR 1.0 上采样开关（默认关闭）
-    pub upscale_fsr: bool,
+    pub upscaler: Upscaler,
+    pub last_cursor_move: Instant,
+    pub panels_visible: bool,
 }
 
 impl UiState {
@@ -39,7 +41,9 @@ impl UiState {
             stats_frames: 0,
             fullscreen: false,
             show_help: false,
-            upscale_fsr: false,
+            upscaler: Upscaler::Off,
+            last_cursor_move: Instant::now(),
+            panels_visible: true,
         }
     }
 
@@ -62,8 +66,8 @@ impl UiState {
 pub enum UiAction {
     Command(Command),
     ToggleFullscreen,
-    /// 切换 FSR 1.0 上采样开关
-    ToggleUpscale(bool),
+    /// 切换上采样器
+    SetUpscaler(Upscaler),
     /// 换主题必须顺带请求一次重绘：暂停时没有下一帧，面板色会停在上一个主题。
     SetTheme(egui::ThemePreference),
 }
@@ -76,14 +80,24 @@ pub fn draw(
     actions: &mut Vec<UiAction>,
 ) {
     let palette = Palette::from(ui.visuals());
-    egui::Panel::top("dyl_hud")
-        .frame(palette.panel_frame())
-        .show(ui, |ui| draw_hud(ui, snapshot, state, &palette));
-    egui::Panel::bottom("dyl_controls")
-        .frame(palette.panel_frame())
-        .show(ui, |ui| {
-            draw_controls(ui, snapshot, hw_decode, state, actions)
-        });
+
+    if state.panels_visible {
+        let top = egui::Panel::top("dyl_hud")
+            .frame(palette.panel_frame())
+            .show(ui, |ui| draw_hud(ui, snapshot, state, &palette));
+        let bottom = egui::Panel::bottom("dyl_controls")
+            .frame(palette.panel_frame())
+            .show(ui, |ui| {
+                draw_controls(ui, snapshot, hw_decode, state, actions)
+            });
+
+        if let Some(pos) = ui.ctx().input(|i| i.pointer.latest_pos()) {
+            if top.response.rect.contains(pos) || bottom.response.rect.contains(pos) {
+                state.last_cursor_move = Instant::now();
+            }
+        }
+    }
+
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE)
         .show(ui, |ui| draw_center(ui, snapshot, state, &palette));
@@ -343,11 +357,26 @@ fn draw_controls(
         draw_decode_menu(ui, snapshot, hw_decode, actions);
 
         ui.separator();
-        let mut upscale = state.upscale_fsr;
-        if ui.checkbox(&mut upscale, "FSR").changed() {
-            state.upscale_fsr = upscale;
-            actions.push(UiAction::ToggleUpscale(upscale));
-        }
+        let upscale_label = match state.upscaler {
+            Upscaler::Off => "上采样: 关",
+            Upscaler::Fsr1 => "上采样: FSR1",
+            Upscaler::Sgsr1 => "上采样: SGSR1",
+        };
+        egui::ComboBox::from_id_salt("dyl_upscale_menu")
+            .selected_text(upscale_label)
+            .show_ui(ui, |ui| {
+                for (mode, label) in [
+                    (Upscaler::Off, "关"),
+                    (Upscaler::Fsr1, "FSR1"),
+                    (Upscaler::Sgsr1, "SGSR1"),
+                ] {
+                    let response = ui.add(egui::Button::selectable(state.upscaler == mode, label));
+                    if response.clicked() {
+                        state.upscaler = mode;
+                        actions.push(UiAction::SetUpscaler(mode));
+                    }
+                }
+            });
 
         ui.separator();
         let theme = ui.ctx().options(|options| options.theme_preference);

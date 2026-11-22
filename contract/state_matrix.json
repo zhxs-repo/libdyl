@@ -233,6 +233,16 @@
       "ended": { "status": "accepted", "to": "same" },
       "stopped": { "status": "accepted", "to": "same" },
       "error": { "status": "accepted", "to": "same" }
+    },
+    "set_upscale": {
+      "idle": { "status": "accepted", "to": "same" },
+      "loading": { "status": "accepted", "to": "same" },
+      "ready": { "status": "accepted", "to": "same" },
+      "playing": { "status": "accepted", "to": "same" },
+      "paused": { "status": "accepted", "to": "same" },
+      "ended": { "status": "accepted", "to": "same" },
+      "stopped": { "status": "accepted", "to": "same" },
+      "error": { "status": "accepted", "to": "same" }
     }
   }
 }

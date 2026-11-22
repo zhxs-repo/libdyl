@@ -359,10 +359,12 @@ fn capabilities_fixtures_round_trip_and_respect_presentation_rules() {
             caps.features.track_switching,
             "select_track 已实现（音轨与字幕轨），能力位必须如实报 true"
         );
-        // 硬解只在实测过的平台声明；夹具不是实现，dyl-engine 测试与实现比对
+        // 硬解只在实测过的平台声明；夹具不是实现，dyl-engine 测试与实现比对。
+        // Windows 走 GPU device + transfer 回传，Android 走 MediaCodec 独立解码器
+        // 直出 CPU 帧（MIX 2S 实测逐字节一致），两条路都已验收。
         assert_eq!(
             caps.features.hw_decode,
-            platform == "windows",
+            platform == "windows" || platform == "android",
             "{platform} 的 hw_decode 与已实测平台不符"
         );
         assert!(!caps.gpu_backends.is_empty());

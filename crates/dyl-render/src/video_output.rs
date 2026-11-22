@@ -159,6 +159,10 @@ pub trait VideoOutput: Send {
     /// 替换叠加层栈（字幕、弹幕）。
     fn set_overlays(&mut self, _overlays: Vec<Box<dyn Overlay>>) {}
 
+    /// 切换空间上采样算法。默认无操作：只有真正持有合成器的输出
+    /// （`ExternalRenderer` / shell 自己处理）才需要响应。
+    fn set_upscale(&mut self, _cfg: crate::upscale::UpscaleConfig) {}
+
     /// 冻结叠加层挂钟（暂停/EOF）。
     fn freeze_overlay_clock(&self) {}
 
@@ -255,6 +259,10 @@ impl OutputSlot {
 
     pub fn set_overlays(&self, overlays: Vec<Box<dyn Overlay>>) {
         self.output.lock().set_overlays(overlays);
+    }
+
+    pub fn set_upscale(&self, cfg: crate::upscale::UpscaleConfig) {
+        self.output.lock().set_upscale(cfg);
     }
 
     pub fn freeze_overlay_clock(&self) {

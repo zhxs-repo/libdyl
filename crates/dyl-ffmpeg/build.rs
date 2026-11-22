@@ -79,6 +79,14 @@ fn main() {
         println!("cargo:rustc-link-lib=log");
         println!("cargo:rustc-link-lib=dl");
 
+        // MediaCodec hwaccel: libavcodec's mediacodec_wrapper.c calls
+        // AMediaCodec_*/ANativeWindow_* from libmediandk + libandroid. The shared
+        // Android FFmpeg build enables --enable-mediacodec (see
+        // scripts/build_ffmpeg_android.sh); both libs are in the NDK sysroot.
+        // Linking them when a build lacks mediacodec is harmless (stubs exist).
+        println!("cargo:rustc-link-lib=android");
+        println!("cargo:rustc-link-lib=mediandk");
+
         // No -Wl,--exclude-libs here: `cargo:rustc-link-arg` from a dependency is not
         // forwarded to the cdylib link anyway, and it is unnecessary -- rustc
         // emits a version script for every cdylib that hides everything except

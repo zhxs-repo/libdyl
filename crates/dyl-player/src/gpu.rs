@@ -7,7 +7,9 @@
 use std::sync::Arc;
 
 use dyl_engine::{HostOutputHandles, OverlayHandles};
-use dyl_render::{install_nonfatal_error_handler, FrameCompositor, OverlayArea, SharedOverlay};
+use dyl_render::{
+    install_nonfatal_error_handler, FrameCompositor, OverlayArea, SharedOverlay, Upscaler,
+};
 use winit::window::Window;
 
 pub struct GpuContext {
@@ -29,7 +31,7 @@ impl GpuContext {
         window: Arc<Window>,
         handles: HostOutputHandles,
         overlays: OverlayHandles,
-        upscale_fsr: bool,
+        upscaler: Upscaler,
         hdr_peak_nits: f32,
     ) -> Result<Self, String> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
@@ -118,9 +120,9 @@ impl GpuContext {
             Box::new(SharedOverlay::new(overlays.danmaku)),
         ]);
         // 渲染策略：上采样与 HDR 目标峰值都在建管线时一次性下发
-        if upscale_fsr {
+        if upscaler != Upscaler::Off {
             compositor.set_upscale(dyl_render::UpscaleConfig {
-                upscaler: dyl_render::Upscaler::Fsr1,
+                upscaler,
                 ..Default::default()
             });
         }

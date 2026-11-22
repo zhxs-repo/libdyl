@@ -5,7 +5,7 @@
 //! 分离：`attach_surface` 创建成功后才换入 `OutputSlot`，失败保留旧输出。
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -15,7 +15,7 @@ use dyl_core::contract::{
     Command, CommandEnvelope, CommandOp, DanmakuSnapshot, DecodeBackend, DecodeMode,
     DecodeSnapshot, ErrorCode, Event, EventEnvelope, PlayerState, Snapshot, StatsSnapshot,
     SubtitleSnapshot, SurfaceAttached, SurfaceDescriptor, SurfaceDetached, SurfaceResized,
-    SurfaceStatus, SyncConfig, TrackKind, SCHEMA_VERSION,
+    SurfaceStatus, SyncConfig, TrackKind, Upscaler, SCHEMA_VERSION,
 };
 use dyl_pipeline::{Pipeline, PipelineEventMsg};
 use dyl_render::{NullOutput, OutputSlot, OutputStats, OverlayClock, VideoOutput};
@@ -77,6 +77,9 @@ pub(crate) struct EngineShared {
     pub(crate) surface: Mutex<SurfaceRuntime>,
     /// attach/detach/resize 必须串行：三者都改 `OutputSlot` 与 Surface 运行时状态
     surface_lock: Mutex<()>,
+    /// 当前上采样算法（原子 u8：0=off, 1=fsr1, 2=sgsr1）。Surface 重建时
+    /// 新渲染线程从这里继承设置，避免 Android Activity 重建后偷偷回到 off。
+    upscaler: AtomicU8,
     in_flight: Mutex<HashSet<u64>>,
     next_request_id: AtomicU64,
     retired: Mutex<Vec<JoinHandle<()>>>,
@@ -139,6 +142,7 @@ impl EngineShared {
             snapshot: RwLock::new(Arc::new(snapshot)),
             surface: Mutex::new(SurfaceRuntime::default()),
             surface_lock: Mutex::new(()),
+            upscaler: AtomicU8::new(0),
             in_flight: Mutex::new(HashSet::new()),
             next_request_id: AtomicU64::new(0),
             retired: Mutex::new(Vec::new()),
@@ -150,6 +154,23 @@ impl EngineShared {
 
     pub(crate) fn publish(&self, snapshot: Snapshot) {
         *self.snapshot.write() = Arc::new(snapshot);
+    }
+
+    pub(crate) fn upscaler(&self) -> Upscaler {
+        match self.upscaler.load(Ordering::Acquire) {
+            1 => Upscaler::Fsr1,
+            2 => Upscaler::Sgsr1,
+            _ => Upscaler::Off,
+        }
+    }
+
+    pub(crate) fn set_upscaler(&self, upscaler: Upscaler) {
+        let value = match upscaler {
+            Upscaler::Off => 0,
+            Upscaler::Fsr1 => 1,
+            Upscaler::Sgsr1 => 2,
+        };
+        self.upscaler.store(value, Ordering::Release);
     }
 
     pub(crate) fn finish_command(&self, request_id: u64) {
@@ -335,7 +356,7 @@ impl Engine {
         let scale_factor = desc.scale_factor();
 
         let _guard = self.shared.surface_lock.lock();
-        let renderer = create_output(handle, &self.shared.overlays)?;
+        let renderer = create_output(handle, &self.shared.overlays, self.shared.upscaler())?;
         let old = self.shared.output.replace(Box::new(renderer));
         *self.shared.surface.lock() = SurfaceRuntime::attached(kind, width, height, scale_factor);
         self.retire_replaced_output(old, "attach");

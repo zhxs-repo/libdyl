@@ -20,7 +20,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart' show LogicalKeyboardKey;
+import 'package:flutter/services.dart' show LogicalKeyboardKey, MethodChannel;
 import 'package:dyl_flutter/dyl_flutter.dart';
 
 void main() {
@@ -48,10 +48,12 @@ class PlayerPage extends StatefulWidget {
 }
 
 class _PlayerPageState extends State<PlayerPage> {
-  /// 来自 --dart-define 的叠加层路径（便于自动化验证）。视频本身一律由选择器
-  /// 选：启动不加载也不播放，否则每次打开都在放那个测试文件。
+  /// 来自 --dart-define 的叠加层路径（便于自动化验证）。默认视频仍由选择器选：
+  /// 启动不加载也不播放，否则每次打开都在放那个测试文件；`DYL_VIDEO` 只在
+  /// 自动化回归里预置一个文件（例如验证 Android MediaCodec 硬解通路）。
   static const _subtitlePath = String.fromEnvironment('DYL_SUBTITLE');
   static const _danmakuPath = String.fromEnvironment('DYL_DANMAKU');
+  static const _videoPathDefine = String.fromEnvironment('DYL_VIDEO');
 
   /// 会改变画面内容的命令：完成之后必须补一次 present（见 [_onEvent]）。
   static const _overlayOps = {
@@ -82,15 +84,59 @@ class _PlayerPageState extends State<PlayerPage> {
 
   /// 沉浸模式：视频 view 铺满整个窗口（无 AppBar、无控制区）。
   ///
-  /// 内核的弹幕画布就是 attach 的 surface，所以 surface 多大弹幕就铺多大；
-  /// 退出只能靠键盘 —— Windows 上子 HWND 盖在 Flutter 视图上面，鼠标点不到
-  /// Flutter 的按钮。
+  /// 内核的弹幕画布就是 attach 的 surface，所以 surface 多大弹幕就铺多大。
+  /// 全屏下用 OSC（on-screen controller）覆盖在 surface 上操作：点画面唤出，
+  /// 几秒无操作自动隐藏，也可以点退出按钮 / 按返回键回到竖屏。
   bool _immersive = false;
+
+  /// OSC 是否可见。进入全屏时显示，[_oscAutoHide] 后自动隐藏。
+  bool _oscVisible = false;
+  Timer? _oscTimer;
+  static const _oscAutoHide = Duration(seconds: 4);
+
+  /// 系统级全屏通道（MainActivity.kt）。桌面端没有对应实现，调用失败静默忽略。
+  static const _systemChannel = MethodChannel('dev.dylplayer.example/system');
+
+  void _setImmersive(bool enabled) {
+    if (_immersive == enabled) return;
+    setState(() {
+      _immersive = enabled;
+      _oscVisible = enabled;
+    });
+    if (Platform.isAndroid) {
+      _systemChannel
+          .invokeMethod<void>('setFullscreen', {'enabled': enabled})
+          .catchError((Object _) {});
+      // 全屏强制横屏（传感器横屏，正反方向都行）；退出恢复系统自动方向。
+      _systemChannel
+          .invokeMethod<void>('setLandscape', {'enabled': enabled})
+          .catchError((Object _) {});
+    }
+    _resetOscTimer();
+  }
+
+  void _resetOscTimer() {
+    _oscTimer?.cancel();
+    if (!_immersive) return;
+    _oscTimer = Timer(_oscAutoHide, () {
+      if (mounted && _immersive) setState(() => _oscVisible = false);
+    });
+  }
+
+  /// 点画面唤出 OSC 并重新计时。
+  void _showOsc() {
+    if (!_immersive) return;
+    if (!_oscVisible) setState(() => _oscVisible = true);
+    _resetOscTimer();
+  }
 
   /// 解码设置与实际后端；快照的 `decode` 是真相，事件只用来及时刷新。
   DecodeMode _decodeMode = DecodeMode.auto;
   DecodeBackend _decodeBackend = DecodeBackend.software;
   String? _decodeDevice;
+
+  /// 空间上采样：默认关闭。切换即时生效，不重开管线。
+  Upscaler _upscaler = Upscaler.off;
 
   String get _decodeLabel {
     if (_decodeBackend == DecodeBackend.hardware) {
@@ -116,6 +162,48 @@ class _PlayerPageState extends State<PlayerPage> {
 
   bool get _hasDanmakuSource => _danmakuLabel.isNotEmpty;
 
+  /// 字幕 / 弹幕显隐开关。按钮**常驻**，没有来源时只是禁用——绝不再按
+  /// `if (_hasXxxSource)` 条件构建，否则关掉一次就再也点不到（用户实测）。
+  void _toggleSubtitle() {
+    final next = !_subtitleOn;
+    setState(() => _subtitleOn = next);
+    final client = _client;
+    if (client != null) _fire(client.setSubtitleVisible(next));
+  }
+
+  void _toggleDanmaku() {
+    final next = !_danmakuOn;
+    setState(() => _danmakuOn = next);
+    final client = _client;
+    if (client != null) _fire(client.setDanmakuVisible(next));
+  }
+
+  Widget _subtitleToggle({bool compact = false}) => TextButton.icon(
+        onPressed: _hasSubtitleSource ? _toggleSubtitle : null,
+        icon: Icon(
+          _subtitleOn ? Icons.subtitles : Icons.subtitles_off,
+          size: 18,
+        ),
+        label: Text(
+          compact
+              ? (_subtitleOn ? 'Sub on' : 'Sub off')
+              : (_subtitleOn ? 'Subs on' : 'Subs off'),
+        ),
+      );
+
+  Widget _danmakuToggle({bool compact = false}) => TextButton.icon(
+        onPressed: _hasDanmakuSource ? _toggleDanmaku : null,
+        icon: Icon(
+          _danmakuOn ? Icons.chat_bubble : Icons.chat_bubble_outline,
+          size: 18,
+        ),
+        label: Text(
+          compact
+              ? (_danmakuOn ? 'DM on' : 'DM off')
+              : (_danmakuOn ? 'Danmaku on' : 'Danmaku off'),
+        ),
+      );
+
   @override
   void initState() {
     super.initState();
@@ -129,6 +217,11 @@ class _PlayerPageState extends State<PlayerPage> {
       client.events.listen(_onEvent);
       _startTicker();
       setState(() => _status = 'ready');
+      if (_videoPathDefine.isNotEmpty) {
+        _videoPath = _videoPathDefine;
+        _videoLabel = _videoPathDefine.split(RegExp(r'[/\\]')).last;
+        _load();
+      }
     } catch (e) {
       setState(() {
         _error = 'Failed to load libdyl: $e';
@@ -435,6 +528,16 @@ class _PlayerPageState extends State<PlayerPage> {
   @override
   void dispose() {
     _ticker?.cancel();
+    _oscTimer?.cancel();
+    // 全屏时退出别把系统导航栏或横屏锁留在身上
+    if (_immersive && Platform.isAndroid) {
+      _systemChannel
+          .invokeMethod<void>('setFullscreen', {'enabled': false})
+          .catchError((Object _) {});
+      _systemChannel
+          .invokeMethod<void>('setLandscape', {'enabled': false})
+          .catchError((Object _) {});
+    }
     _client?.dispose();
     super.dispose();
   }
@@ -456,107 +559,256 @@ class _PlayerPageState extends State<PlayerPage> {
             ),
           );
 
-    return CallbackShortcuts(
-      bindings: {
-        const SingleActivator(LogicalKeyboardKey.keyF): () =>
-            setState(() => _immersive = !_immersive),
-        // 整窗模式下 surface 盖住所有 Flutter 控件，退出只能靠键盘。字母键会被
-        // 中文输入法接去做拼音合成（实测 F 打不开也关不掉），Esc 不经输入法，
-        // 所以它才是这个模式下真正可用的退出键。
-        const SingleActivator(LogicalKeyboardKey.escape): () {
-          if (_immersive) setState(() => _immersive = false);
-        },
+    return PopScope(
+      // 全屏时返回键退出全屏，而不是直接退掉 Activity
+      canPop: !_immersive,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && _immersive) _setImmersive(false);
       },
-      child: Focus(
-        autofocus: true,
-        child: Scaffold(
-          backgroundColor: _immersive ? Colors.black : null,
-          // 整窗模式隐藏 AppBar：留着它会占掉一条，surface 就不是整窗了。
-          appBar: _immersive
-              ? null
-              : AppBar(
-                  title: const Text('Dyl Player'),
-                  // AppBar 这一条**不用 tooltip**：视频是 Flutter 视图之上的子
-                  // HWND，Flutter 画进视频矩形里的一切都会被盖住，而 tooltip 只会
-                  // 出现在锚点的正上或正下——往上出不了 Flutter 视图，往下正好压在
-                  // surface 上（实测两头都看不见）。这一条只有 56px，也塞不下气泡，
-                  // 所以开关状态一律写进按钮文字，不靠悬停。
-                  actions: [
-                    TextButton.icon(
-                      onPressed: () => setState(() => _immersive = true),
-                      icon: const Icon(Icons.fullscreen, size: 18),
-                      label: const Text('Fill'),
-                    ),
-                    // 开关按钮只要挂了叠加层就**常驻**：早先用 `if (_subtitleOn)`
-                    // 包住，一隐藏按钮就跟着消失，再也没有第二次点击的机会。
-                    if (_hasSubtitleSource)
-                      TextButton.icon(
-                        onPressed: () {
-                          final next = !_subtitleOn;
-                          setState(() => _subtitleOn = next);
-                          final c = _client;
-                          if (c != null) {
-                            _fire(c.setSubtitleVisible(next));
-                          }
-                        },
-                        icon: Icon(
-                          _subtitleOn ? Icons.subtitles : Icons.subtitles_off,
-                          size: 18,
-                        ),
-                        label: Text(_subtitleOn ? 'Subs on' : 'Subs off'),
-                      ),
-                    if (_hasDanmakuSource)
-                      TextButton.icon(
-                        onPressed: () {
-                          final next = !_danmakuOn;
-                          setState(() => _danmakuOn = next);
-                          final c = _client;
-                          if (c != null) {
-                            _fire(c.setDanmakuVisible(next));
-                          }
-                        },
-                        icon: Icon(
-                          _danmakuOn
-                              ? Icons.chat_bubble
-                              : Icons.chat_bubble_outline,
-                          size: 18,
-                        ),
-                        label: Text(_danmakuOn ? 'Danmaku on' : 'Danmaku off'),
-                      ),
-                  ],
-                ),
-          // `video` 必须**永远待在同一层级的同一槽位**：写成 `body: video` 会换掉
-          // 祖先链，State 被 dispose → detach + 新建 surface → 内核 EOF 时新
-          // renderer 手里没有帧，画面直接黑。槽位不变就只是 resizeSurface，
-          // 冻结帧和弹幕都保得住。
-          body: LayoutBuilder(
-            builder: (context, constraints) {
-              final controls = _buildControls(client);
-              final sideBySide = !_immersive && constraints.maxHeight < 500;
-              final panelWidth = (constraints.maxWidth * 0.4).clamp(
-                200.0,
-                360.0,
-              );
-              return Column(
-                children: [
-                  Expanded(
-                    child: Row(
+      child: CallbackShortcuts(
+        bindings: {
+          const SingleActivator(LogicalKeyboardKey.keyF): () =>
+              _setImmersive(!_immersive),
+          const SingleActivator(LogicalKeyboardKey.escape): () {
+            if (_immersive) _setImmersive(false);
+          },
+        },
+        child: Focus(
+          autofocus: true,
+          child: Scaffold(
+            backgroundColor: _immersive ? Colors.black : null,
+            // 全屏按钮与字幕/弹幕开关都移进底部控制条 / OSC：AppBar 这一条
+            // 在手机宽度上塞三个带文字的按钮会溢出，Fill 把后两个挤没了。
+            appBar: _immersive
+                ? null
+                : AppBar(title: const Text('Dyl Player')),
+            // `video` 必须**永远待在同一层级的同一槽位**：写成 `body: video` 会换掉
+            // 祖先链，State 被 dispose → detach + 新建 surface → 内核 EOF 时新
+            // renderer 手里没有帧，画面直接黑。槽位不变就只是 resizeSurface，
+            // 冻结帧和弹幕都保得住。
+            body: Stack(
+              children: [
+                LayoutBuilder(
+                  builder: (context, constraints) {
+                    final controls = _buildControls(client);
+                    final sideBySide =
+                        !_immersive && constraints.maxHeight < 500;
+                    final panelWidth = (constraints.maxWidth * 0.4).clamp(
+                      200.0,
+                      360.0,
+                    );
+                    return Column(
                       children: [
-                        Expanded(child: video),
-                        if (sideBySide)
-                          SizedBox(
-                            width: panelWidth,
-                            child: SingleChildScrollView(child: controls),
+                        Expanded(
+                          child: Row(
+                            children: [
+                              Expanded(child: video),
+                              if (sideBySide)
+                                SizedBox(
+                                  width: panelWidth,
+                                  child: SingleChildScrollView(child: controls),
+                                ),
+                            ],
                           ),
+                        ),
+                        if (!sideBySide && !_immersive) controls,
                       ],
+                    );
+                  },
+                ),
+                // OSC 覆盖层：只在全屏出现，点击唤出/自动隐藏
+                if (_immersive)
+                  Positioned.fill(
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTap: _showOsc,
+                      child: AnimatedOpacity(
+                        opacity: _oscVisible ? 1.0 : 0.0,
+                        duration: const Duration(milliseconds: 180),
+                        // 隐藏时穿透点击，让画面点一下能把 OSC 唤回来
+                        child: IgnorePointer(
+                          ignoring: !_oscVisible,
+                          child: _buildOsc(client),
+                        ),
+                      ),
                     ),
                   ),
-                  if (!sideBySide && !_immersive) controls,
-                ],
-              );
-            },
+              ],
+            ),
           ),
         ),
+      ),
+    );
+  }
+
+  /// 全屏 OSC：退出按钮 + 播放控制 + 字幕/弹幕开关 + 上采样/解码下拉。
+  /// 在 Android 上这是画在 PlatformView 之上的 Flutter widget，能正常接收点击。
+  Widget _buildOsc(DylClient? client) {
+    final playing = _state == PlayerState.playing;
+    return SafeArea(
+      child: Column(
+        children: [
+          // 顶栏：退出 + 状态
+          Container(
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                colors: [
+                  Colors.black.withValues(alpha: 0.75),
+                  Colors.black.withValues(alpha: 0.0),
+                ],
+              ),
+            ),
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+            child: Row(
+              children: [
+                IconButton(
+                  tooltip: '退出全屏',
+                  onPressed: () => _setImmersive(false),
+                  icon: const Icon(Icons.fullscreen_exit, color: Colors.white),
+                ),
+                const Text(
+                  'Dyl Player',
+                  style: TextStyle(color: Colors.white, fontSize: 14),
+                ),
+                const Spacer(),
+                Text(
+                  _status,
+                  style: const TextStyle(color: Colors.white70, fontSize: 11),
+                ),
+              ],
+            ),
+          ),
+          const Spacer(),
+          // 底栏：控制项
+          Container(
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.bottomCenter,
+                end: Alignment.topCenter,
+                colors: [
+                  Colors.black.withValues(alpha: 0.85),
+                  Colors.black.withValues(alpha: 0.0),
+                ],
+              ),
+            ),
+            padding: const EdgeInsets.fromLTRB(12, 20, 12, 8),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Row(
+                  children: [
+                    Text(
+                      _positionLabel,
+                      style: const TextStyle(color: Colors.white, fontSize: 12),
+                    ),
+                    const Spacer(),
+                    Text(
+                      _format(_duration),
+                      style: const TextStyle(color: Colors.white, fontSize: 12),
+                    ),
+                  ],
+                ),
+                SliderTheme(
+                  data: SliderTheme.of(context).copyWith(
+                    activeTrackColor: Colors.white,
+                    inactiveTrackColor: Colors.white38,
+                    thumbColor: Colors.white,
+                  ),
+                  child: Slider(
+                    value: _sliderValue,
+                    max: _duration.inMilliseconds > 0
+                        ? _duration.inMilliseconds.toDouble()
+                        : 1,
+                    onChangeStart: client == null
+                        ? null
+                        : (v) => setState(() => _scrubbing = v),
+                    onChanged: client == null
+                        ? null
+                        : (v) => setState(() => _scrubbing = v),
+                    onChangeEnd: client == null
+                        ? null
+                        : (v) {
+                            setState(() => _scrubbing = null);
+                            _seekTo(v);
+                          },
+                  ),
+                ),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                  children: [
+                    IconButton(
+                      tooltip: 'play / pause',
+                      onPressed: client == null ? null : _togglePlayPause,
+                      icon: Icon(
+                        playing ? Icons.pause : Icons.play_arrow,
+                        color: Colors.white,
+                      ),
+                    ),
+                    IconButton(
+                      tooltip: 'stop',
+                      onPressed: client == null ? null : _stop,
+                      icon: const Icon(Icons.stop, color: Colors.white),
+                    ),
+                    _oscToggleButton(
+                      icon: _subtitleOn ? Icons.subtitles : Icons.subtitles_off,
+                      label: _subtitleOn ? 'Sub on' : 'Sub off',
+                      enabled: _hasSubtitleSource,
+                      onPressed: _toggleSubtitle,
+                    ),
+                    _oscToggleButton(
+                      icon: _danmakuOn
+                          ? Icons.chat_bubble
+                          : Icons.chat_bubble_outline,
+                      label: _danmakuOn ? 'DM on' : 'DM off',
+                      enabled: _hasDanmakuSource,
+                      onPressed: _toggleDanmaku,
+                    ),
+                  ],
+                ),
+                Row(
+                  children: [
+                    Expanded(child: _upscaleMenu(client, dark: true)),
+                    if (client != null && client.capabilities.features.hwDecode) ...[
+                      const SizedBox(width: 12),
+                      Expanded(child: _decodeMenu(client, dark: true)!),
+                    ],
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _oscToggleButton({
+    required IconData icon,
+    required String label,
+    required bool enabled,
+    required VoidCallback onPressed,
+  }) {
+    final child = Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Icon(icon, size: 20, color: enabled ? Colors.white : Colors.white30),
+        const SizedBox(height: 2),
+        Text(
+          label,
+          style: TextStyle(
+            color: enabled ? Colors.white : Colors.white30,
+            fontSize: 11,
+          ),
+        ),
+      ],
+    );
+    return InkWell(
+      onTap: enabled ? onPressed : null,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+        child: child,
       ),
     );
   }
@@ -574,10 +826,8 @@ class _PlayerPageState extends State<PlayerPage> {
               'decode: $_decodeLabel',
               style: Theme.of(context).textTheme.bodySmall,
             ),
-            // 整窗模式下子 HWND 盖住整块 Flutter 视图：控件就算画出来也会被视频
-            // 表面盖掉，所以退出只能靠键盘（Esc 不经输入法，F 会被中文拼音吃掉）。
             Text(
-              'F fills the window (danmaku span it), Esc exits',
+              'Fill 进入全屏（横屏 + OSC），点画面唤出控制条',
               style: Theme.of(context).textTheme.bodySmall,
             ),
             if (_error != null)
@@ -609,6 +859,12 @@ class _PlayerPageState extends State<PlayerPage> {
                   tooltip: 'stop',
                   onPressed: client == null ? null : _stop,
                   icon: const Icon(Icons.stop),
+                ),
+                const SizedBox(width: 8),
+                IconButton.filled(
+                  tooltip: '全屏（横屏）',
+                  onPressed: () => _setImmersive(true),
+                  icon: const Icon(Icons.fullscreen),
                 ),
               ],
             ),
@@ -642,7 +898,18 @@ class _PlayerPageState extends State<PlayerPage> {
               ],
             ),
             const SizedBox(height: 8),
+            // 字幕/弹幕显隐开关常驻：没有来源时按钮仍在、只是禁用；
+            // 不再随 _hasXxxSource 条件构建，避免关掉一次就点不回来。
+            Row(
+              children: [
+                Expanded(child: _subtitleToggle()),
+                const SizedBox(width: 8),
+                Expanded(child: _danmakuToggle()),
+              ],
+            ),
+            const SizedBox(height: 8),
             ?_decodeMenu(client),
+            _upscaleMenu(client),
             ?_trackMenuRow(),
             Row(
               children: [
@@ -710,11 +977,14 @@ class _PlayerPageState extends State<PlayerPage> {
 
   /// 解码方式下拉。`hw_decode` 能力位为假时整个菜单不出现：那里 `auto`
   /// 不尝试硬件、恒等于软解，列出"自动"只会误导。
-  Widget? _decodeMenu(DylClient? client) {
+  Widget? _decodeMenu(DylClient? client, {bool dark = false}) {
     if (client == null || !client.capabilities.features.hwDecode) return null;
+    final labelStyle = dark
+        ? const TextStyle(color: Colors.white70, fontSize: 12)
+        : Theme.of(context).textTheme.bodySmall;
     return Row(
       children: [
-        Text('Decode', style: Theme.of(context).textTheme.bodySmall),
+        Text('Decode', style: labelStyle),
         const SizedBox(width: 6),
         Expanded(
           child: DropdownButton<DecodeMode>(
@@ -737,6 +1007,100 @@ class _PlayerPageState extends State<PlayerPage> {
                 value: DecodeMode.auto,
                 child: Text('Hardware (auto)'),
               ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// 空间上采样下拉。默认 `off`（双线性）；FSR1 锐利干净，SGSR1 单 pass 省电
+  /// 但对动画硬边会产生锯齿（见 dev_docs/超分着色器评估.md）。
+  Widget _upscaleMenu(DylClient? client, {bool dark = false}) {
+    final labelStyle = dark
+        ? const TextStyle(color: Colors.white70, fontSize: 12)
+        : Theme.of(context).textTheme.bodySmall;
+    final dropdownStyle = dark
+        ? DropdownButtonHideUnderline(
+            child: DropdownButton<Upscaler>(
+              isExpanded: true,
+              dropdownColor: const Color(0xFF202020),
+              value: _upscaler,
+              onChanged: client == null
+                  ? null
+                  : (mode) {
+                      if (mode == null) return;
+                      setState(() {
+                        _error = null;
+                        _upscaler = mode;
+                      });
+                      _fire(client.setUpscale(mode));
+                      _resetOscTimer();
+                    },
+              items: const [
+                DropdownMenuItem(
+                  value: Upscaler.off,
+                  child: Text('Off', style: TextStyle(color: Colors.white)),
+                ),
+                DropdownMenuItem(
+                  value: Upscaler.fsr1,
+                  child: Text('FSR 1', style: TextStyle(color: Colors.white)),
+                ),
+                DropdownMenuItem(
+                  value: Upscaler.sgsr1,
+                  child: Text('SGSR 1', style: TextStyle(color: Colors.white)),
+                ),
+              ],
+              selectedItemBuilder: (context) => [
+                Upscaler.off,
+                Upscaler.fsr1,
+                Upscaler.sgsr1,
+              ]
+                  .map(
+                    (v) => Text(
+                      switch (v) {
+                        Upscaler.off => 'Off',
+                        Upscaler.fsr1 => 'FSR 1',
+                        Upscaler.sgsr1 => 'SGSR 1',
+                      },
+                      style: const TextStyle(color: Colors.white, fontSize: 13),
+                    ),
+                  )
+                  .toList(),
+            ),
+          )
+        : null;
+    if (dark && dropdownStyle != null) {
+      return Row(
+        children: [
+          Text('Upscale', style: labelStyle),
+          const SizedBox(width: 6),
+          Expanded(child: dropdownStyle),
+        ],
+      );
+    }
+    return Row(
+      children: [
+        Text('Upscale', style: labelStyle),
+        const SizedBox(width: 6),
+        Expanded(
+          child: DropdownButton<Upscaler>(
+            isExpanded: true,
+            value: _upscaler,
+            onChanged: client == null
+                ? null
+                : (mode) {
+                    if (mode == null) return;
+                    setState(() {
+                      _error = null;
+                      _upscaler = mode;
+                    });
+                    _fire(client.setUpscale(mode));
+                  },
+            items: const [
+              DropdownMenuItem(value: Upscaler.off, child: Text('Off')),
+              DropdownMenuItem(value: Upscaler.fsr1, child: Text('FSR 1')),
+              DropdownMenuItem(value: Upscaler.sgsr1, child: Text('SGSR 1')),
             ],
           ),
         ),

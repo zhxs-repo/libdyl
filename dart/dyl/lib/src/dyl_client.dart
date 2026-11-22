@@ -312,6 +312,11 @@ class DylClient {
   Future<CommandCompletedEvent> setDecodeMode(DecodeMode mode) =>
       execute(SetDecodeModeCommand(mode));
 
+  /// Switch spatial upscaler. Takes effect on the next frame without reopening
+  /// the pipeline; `off` restores plain bilinear scaling.
+  Future<CommandCompletedEvent> setUpscale(Upscaler upscaler) =>
+      execute(SetUpscaleCommand(upscaler));
+
   /// Set playback speed (0.25–4.0).
   Future<CommandCompletedEvent> setSpeed(double speed) =>
       execute(SetSpeedCommand(speed));

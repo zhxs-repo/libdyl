@@ -110,6 +110,8 @@ pub struct FrameCompositor {
     invalidated: bool,
     /// FSR 1.0 上采样阶段（默认关闭）
     fsr: crate::upscale::FsrStage,
+    /// SGSR 1.0 上采样阶段（默认关闭）
+    sgsr: crate::upscale::SgsrStage,
     upscale: crate::upscale::UpscaleConfig,
     /// HDR→SDR 映射参数（默认 1000 nit 内容峰值 → 85 nit 电平）
     hdr: HdrTarget,
@@ -162,6 +164,7 @@ impl FrameCompositor {
             last_pts: 0.0,
             invalidated: false,
             fsr: crate::upscale::FsrStage::new(device, surface_format),
+            sgsr: crate::upscale::SgsrStage::new(device, surface_format),
             upscale: crate::upscale::UpscaleConfig::default(),
             hdr: HdrTarget::default(),
         }
@@ -478,17 +481,35 @@ impl FrameCompositor {
             );
 
         if upscale && self.video_width > 0 && self.video_height > 0 {
-            self.fsr.render(
-                &self.device,
-                &self.queue,
-                encoder,
-                view,
-                &self.fsr_yuv_pipeline,
-                &self.bind_group,
-                (self.video_width, self.video_height),
-                rect,
-                self.upscale.rcas_stops,
-            );
+            match self.upscale.upscaler {
+                crate::upscale::Upscaler::Fsr1 => {
+                    self.fsr.render(
+                        &self.device,
+                        &self.queue,
+                        encoder,
+                        view,
+                        &self.fsr_yuv_pipeline,
+                        &self.bind_group,
+                        (self.video_width, self.video_height),
+                        rect,
+                        self.upscale.rcas_stops,
+                    );
+                }
+                crate::upscale::Upscaler::Sgsr1 => {
+                    self.sgsr.render(
+                        &self.device,
+                        &self.queue,
+                        encoder,
+                        view,
+                        &self.fsr_yuv_pipeline,
+                        &self.bind_group,
+                        (self.video_width, self.video_height),
+                        rect,
+                        self.upscale.edge_sharpness,
+                    );
+                }
+                crate::upscale::Upscaler::Off => {}
+            }
         } else {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("compositor_video_pass"),

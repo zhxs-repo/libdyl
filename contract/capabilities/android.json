@@ -18,7 +18,7 @@
     "subtitle_formats": ["srt", "ass", "ssa"],
     "embedded_ass_styling": true,
     "track_switching": true,
-    "hw_decode": false,
+    "hw_decode": true,
     "danmaku_formats": ["bilibili_xml"],
     "danmaku_xml_entities": true,
     "seek_modes": ["exact", "keyframe"],

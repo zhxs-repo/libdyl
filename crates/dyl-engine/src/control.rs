@@ -12,16 +12,18 @@ use dyl_core::contract::{
     DecodeBackend, DecodeMode, DecodeSnapshot, ErrorCode, ErrorEvent, ErrorInfo, Event, FileLoaded,
     MediaInfo, PlayerState, PositionChanged, SeekCompleted, SeekMode, SettingsChanged, Snapshot,
     SnapshotError, StateChangeReason, StateChanged, StatsSnapshot, SubtitleSnapshot,
-    SurfaceDetached, SurfaceStatus, SyncConfig, TrackKind, Warning, SCHEMA_VERSION,
+    SurfaceDetached, SurfaceStatus, SyncConfig, TrackKind, Upscaler, Warning, SCHEMA_VERSION,
 };
 use dyl_ffmpeg::TrackSelection;
 use dyl_pipeline::pipeline::SeekRequest;
 use dyl_pipeline::{Pipeline, PipelineEvent, PipelineEventMsg};
+use dyl_render::UpscaleConfig;
 
 use crate::engine::{ControlDiag, ControlMsg, EngineShared, OverlayOutcome};
 use crate::error::EngineError;
 use crate::events::EventBus;
 use crate::load::{spawn as spawn_load, LoadJob, LoadOutcome, LoadPurpose};
+use crate::output::render_upscaler;
 use crate::overlays::OverlayKind;
 use crate::state;
 
@@ -291,6 +293,7 @@ impl ControlState {
             Command::SetAbLoop { a_ms, b_ms } => self.cmd_set_ab_loop(request_id, a_ms, b_ms),
             Command::SeekChapter { index } => self.cmd_seek_chapter(request_id, index),
             Command::SetSyncConfig { config } => self.cmd_set_sync_config(request_id, config),
+            Command::SetUpscale { upscaler } => self.cmd_set_upscale(request_id, upscaler),
         }
     }
 
@@ -748,6 +751,20 @@ impl ControlState {
         if let Some(pipeline) = &self.pipeline {
             pipeline.set_sync_config(&self.sync_config);
         }
+        self.publish();
+        self.emit_settings();
+        self.complete_ok(request_id, op);
+    }
+
+    /// 上采样是纯渲染选项：不改管线、不重开 Surface，下一帧即生效。
+    /// 设置同时存进 EngineShared，使后续 attach_surface 创建的新渲染器继承它。
+    fn cmd_set_upscale(&mut self, request_id: u64, upscaler: Upscaler) {
+        let op = CommandOp::SetUpscale;
+        self.shared.set_upscaler(upscaler);
+        self.shared.output.set_upscale(UpscaleConfig {
+            upscaler: render_upscaler(upscaler),
+            ..Default::default()
+        });
         self.publish();
         self.emit_settings();
         self.complete_ok(request_id, op);

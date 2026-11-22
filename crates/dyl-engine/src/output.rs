@@ -3,12 +3,14 @@
 use std::sync::Arc;
 
 use dyl_core::contract::{
-    ErrorCode, SurfaceDescriptor, SurfaceKind, SurfaceSnapshot, SurfaceStatus, SCHEMA_VERSION,
+    ErrorCode, SurfaceDescriptor, SurfaceKind, SurfaceSnapshot, SurfaceStatus, Upscaler,
+    SCHEMA_VERSION,
 };
 use dyl_core::Result as DylResult;
 use dyl_ffmpeg::VideoFrame;
 use dyl_render::{
-    ExternalRenderer, OutputStats, OutputStatsSnapshot, OverlayClock, SurfaceHandle, VideoOutput,
+    ExternalRenderer, OutputStats, OutputStatsSnapshot, OverlayClock, SurfaceHandle, UpscaleConfig,
+    VideoOutput,
 };
 
 use crate::error::EngineError;
@@ -209,9 +211,19 @@ pub(crate) fn surface_handle(desc: &SurfaceDescriptor) -> Result<SurfaceHandle, 
     })
 }
 
+/// 契约层的 `Upscaler`（纯类型）映射到渲染 crate 的实现类型。
+pub(crate) fn render_upscaler(upscaler: Upscaler) -> dyl_render::Upscaler {
+    match upscaler {
+        Upscaler::Off => dyl_render::Upscaler::Off,
+        Upscaler::Fsr1 => dyl_render::Upscaler::Fsr1,
+        Upscaler::Sgsr1 => dyl_render::Upscaler::Sgsr1,
+    }
+}
+
 pub(crate) fn create_output(
     handle: SurfaceHandle,
     overlays: &OverlayEngines,
+    upscaler: Upscaler,
 ) -> Result<ExternalRenderer, EngineError> {
     let mut renderer = ExternalRenderer::new();
     renderer.init_with_surface(handle).map_err(|e| {
@@ -221,6 +233,13 @@ pub(crate) fn create_output(
         )
     })?;
     renderer.set_overlays(overlays.overlays());
+    // 新 Surface 继承当前上采样设置；默认 Off，与 FrameCompositor 初始值一致。
+    if upscaler != Upscaler::Off {
+        renderer.set_upscale(UpscaleConfig {
+            upscaler: render_upscaler(upscaler),
+            ..Default::default()
+        });
+    }
     Ok(renderer)
 }
 

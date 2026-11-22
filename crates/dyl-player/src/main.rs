@@ -10,6 +10,7 @@ mod ui;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use dyl_render::Upscaler;
 use tracing_subscriber::EnvFilter;
 use winit::event_loop::EventLoop;
 
@@ -18,8 +19,8 @@ struct Args {
     subtitle: Option<PathBuf>,
     danmaku: Option<PathBuf>,
     autoplay: bool,
-    /// 开启 FSR 1.0 上采样（EASU + RCAS）
-    upscale_fsr: bool,
+    /// 上采样器选择
+    upscaler: Upscaler,
     /// HDR→SDR 时内容峰值落到的亮度（nit，相对 SDR 白 100）
     hdr_peak_nits: f32,
 }
@@ -54,7 +55,7 @@ fn main() -> ExitCode {
         subtitle: args.subtitle,
         danmaku: args.danmaku,
         autoplay: args.autoplay,
-        upscale_fsr: args.upscale_fsr,
+        upscaler: args.upscaler,
         hdr_peak_nits: args.hdr_peak_nits,
     };
     let mut app = match app::App::new(startup, proxy) {
@@ -87,7 +88,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Args>, String
         subtitle: None,
         danmaku: None,
         autoplay: true,
-        upscale_fsr: false,
+        upscaler: Upscaler::Off,
         hdr_peak_nits: 85.0,
     };
     let mut args = args.peekable();
@@ -98,10 +99,13 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Args>, String
             "--no-play" => parsed.autoplay = false,
             "--upscale" => {
                 let value = expect_value(&mut args, "--upscale")?;
-                parsed.upscale_fsr = match value.as_str() {
-                    "fsr1" => true,
-                    "off" | "none" => false,
-                    other => return Err(format!("--upscale 只接受 fsr1 / off，收到 {other}")),
+                parsed.upscaler = match value.as_str() {
+                    "fsr1" => Upscaler::Fsr1,
+                    "sgsr1" => Upscaler::Sgsr1,
+                    "off" | "none" => Upscaler::Off,
+                    other => {
+                        return Err(format!("--upscale 只接受 fsr1 / sgsr1 / off，收到 {other}"))
+                    }
                 };
             }
             "--hdr-peak" => {
@@ -145,7 +149,7 @@ fn print_usage() {
            --subtitle <路径>   加载外挂字幕 (SRT/ASS/SSA)\n\
            --danmaku <路径>    加载 B 站 XML 弹幕\n\
            --no-play           加载完成后不自动播放\n\
-           --upscale fsr1|off  上采样器（fsr1 = EASU + RCAS，默认 off）\n\
+           --upscale fsr1|sgsr1|off  上采样器（fsr1 = EASU + RCAS，sgsr1 = 边沿自适应，默认 off）\n\
            --hdr-peak <nit>    PQ 内容峰值落到的电平（默认 85，100 = 顶到白）\n\
            -h, --help          显示帮助\n\
          \n\

@@ -16,7 +16,7 @@ pub mod surface;
 pub use capabilities::{
     AbiVersion, Capabilities, FeatureCapabilities, Limits, PresentationCapabilities,
 };
-pub use command::{Command, CommandEnvelope};
+pub use command::{Command, CommandEnvelope, Upscaler};
 pub use errors::{error_string, ErrorCatalog, ErrorCatalogEntry, ErrorCode};
 pub use event::{
     CommandCompleted, ErrorEvent, Event, EventEnvelope, FileLoaded, PositionChanged, SeekCompleted,
@@ -140,10 +140,11 @@ pub enum CommandOp {
     SetAbLoop,
     SeekChapter,
     SetSyncConfig,
+    SetUpscale,
 }
 
 impl CommandOp {
-    pub const ALL: [Self; 22] = [
+    pub const ALL: [Self; 23] = [
         Self::LoadFile,
         Self::Play,
         Self::Pause,
@@ -166,6 +167,7 @@ impl CommandOp {
         Self::SetAbLoop,
         Self::SeekChapter,
         Self::SetSyncConfig,
+        Self::SetUpscale,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -192,6 +194,7 @@ impl CommandOp {
             Self::SetAbLoop => "set_ab_loop",
             Self::SeekChapter => "seek_chapter",
             Self::SetSyncConfig => "set_sync_config",
+            Self::SetUpscale => "set_upscale",
         }
     }
 }
