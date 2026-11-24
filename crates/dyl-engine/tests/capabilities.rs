@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 
 use dyl_core::contract::Capabilities;
+use serde_json::Value;
 
 fn fixture_path(platform: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -34,10 +35,24 @@ fn live_capabilities_match_the_platform_fixture() {
 
     let live = dyl_engine::capabilities::capabilities();
     assert_eq!(
-        serde_json::to_value(&live).unwrap(),
-        serde_json::to_value(&fixture).unwrap(),
-        "能力位与夹具不一致：改了实现就要同步 `contract/capabilities/{platform}.json`"
+        without_build_dependent_av1(serde_json::to_value(&live).unwrap()),
+        without_build_dependent_av1(serde_json::to_value(&fixture).unwrap()),
+        "能力位与夹具不一致：改了实现就要同步 `contract/capabilities/{platform}.json`；\
+         AV1 由 codec_capabilities_use_the_snapshot_vocabulary 按实际 FFmpeg 构建校验"
     );
+}
+
+/// AV1 取决于所链接的 FFmpeg 是否带 `libdav1d`/`libaom-av1`，同一平台的不同
+/// 构建可以合法地有无该能力；其余能力仍按平台夹具逐字段 golden 校验。
+fn without_build_dependent_av1(mut value: Value) -> Value {
+    if let Some(codecs) = value
+        .get_mut("features")
+        .and_then(|features| features.get_mut("video_codecs"))
+        .and_then(|codecs| codecs.as_array_mut())
+    {
+        codecs.retain(|codec| codec.as_str() != Some("av1"));
+    }
+    value
 }
 
 /// 能力位里的 H.264/HEVC、AAC/FLAC 必须和快照里的 codec 名同一套词表：

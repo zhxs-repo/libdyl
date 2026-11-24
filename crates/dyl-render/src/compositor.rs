@@ -67,6 +67,21 @@ pub fn gpu_texture_features(adapter: &wgpu::Adapter) -> wgpu::Features {
     features
 }
 
+fn frame_display_size(frame: &VideoFrame) -> (u32, u32) {
+    (
+        if frame.display_width > 0 {
+            frame.display_width
+        } else {
+            frame.width
+        },
+        if frame.display_height > 0 {
+            frame.display_height
+        } else {
+            frame.height
+        },
+    )
+}
+
 struct FrameQueue {
     frames: VecDeque<Arc<VideoFrame>>,
 }
