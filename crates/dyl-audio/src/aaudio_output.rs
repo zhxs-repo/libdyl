@@ -179,7 +179,7 @@ mod aaudio_sys {
 }
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 
 use dyl_core::{DylError, Result};
@@ -215,12 +215,33 @@ pub struct AaudioOutput {
     scratch: Vec<f32>,
     /// 写设备前的音量 scratch，同样复用
     device_scratch: Vec<f32>,
+    /// 设备变化标志：AAudio error callback 设置，audio_output_loop 检测并调用 reinit
+    needs_reinit: Arc<AtomicBool>,
+    /// 源采样率/声道数：reinit 时用它们重新初始化
+    src_sample_rate: u32,
+    src_channels: u32,
 }
 
 // SAFETY: AaudioOutput is only used from a dedicated audio thread.
 // The AAudioStream pointer is not accessed concurrently.
 #[cfg(target_os = "android")]
 unsafe impl Send for AaudioOutput {}
+
+/// AAudio error callback：设备断开/重连时设置 needs_reinit flag
+///
+/// user_data 指向 AaudioOutput.needs_reinit 的 AtomicBool（通过 Arc::as_ptr）。
+/// 安全性：AaudioOutput 持有 Arc 的 clone，stream close 后 callback 不再被调用，
+/// 故指针在 callback 使用期间始终有效。AtomicBool 是 Sync 的，多线程访问安全。
+#[cfg(target_os = "android")]
+unsafe extern "C" fn aaudio_error_callback(
+    _stream: *mut aaudio_sys::AAudioStream,
+    user_data: *mut std::os::raw::c_void,
+    error: aaudio_sys::aaudio_result_t,
+) {
+    let needs_reinit = &*(user_data as *const AtomicBool);
+    tracing::warn!("AAudio error callback: error={}, requesting reinit", error);
+    needs_reinit.store(true, Ordering::Release);
+}
 
 #[cfg(target_os = "android")]
 impl AaudioOutput {
@@ -234,6 +255,9 @@ impl AaudioOutput {
             converter: AudioConverter::new(0, 1, 0, 1),
             scratch: Vec::new(),
             device_scratch: Vec::new(),
+            needs_reinit: Arc::new(AtomicBool::new(false)),
+            src_sample_rate: 0,
+            src_channels: 0,
         }
     }
 
@@ -260,6 +284,9 @@ impl Default for AaudioOutput {
 impl AudioOutput for AaudioOutput {
     fn init(&mut self, sample_rate: u32, channels: u32) -> Result<()> {
         tracing::info!("AaudioOutput::init: {}Hz {}ch", sample_rate, channels);
+
+        self.src_sample_rate = sample_rate;
+        self.src_channels = channels;
 
         // 流的实际格式（设备可能不接受请求的采样率/声道数）
         let mut dev_rate = sample_rate;
@@ -289,6 +316,14 @@ impl AudioOutput for AaudioOutput {
             aaudio_sys::AAudioStreamBuilder_setSharingMode(
                 builder,
                 aaudio_sys::AAUDIO_SHARING_MODE_SHARED,
+            );
+
+            // 注册 error callback：设备断开/重连时设置 needs_reinit flag
+            let needs_reinit_ptr = Arc::as_ptr(&self.needs_reinit) as *mut std::os::raw::c_void;
+            aaudio_sys::AAudioStreamBuilder_setErrorCallback(
+                builder,
+                Some(aaudio_error_callback),
+                needs_reinit_ptr,
             );
 
             let mut stream: *mut aaudio_sys::AAudioStream = std::ptr::null_mut();
@@ -508,6 +543,29 @@ impl AudioOutput for AaudioOutput {
     /// 变速后 `audio_output_loop` 会 flush 掉按旧速率重采样的缓冲。
     fn set_speed_arc(&mut self, speed: Arc<AtomicU32>) {
         self.speed = speed;
+    }
+
+    fn needs_reinit(&self) -> bool {
+        self.needs_reinit.load(Ordering::Acquire)
+    }
+
+    fn reinit(&mut self) -> Result<()> {
+        tracing::info!("AaudioOutput::reinit: rebuilding after device change");
+        if let Some(stream) = self.stream.take() {
+            unsafe {
+                aaudio_sys::AAudioStream_requestStop(stream);
+                aaudio_sys::AAudioStream_close(stream);
+            }
+        }
+        self.buffer.lock().clear();
+        self.converter.reset();
+        match self.init(self.src_sample_rate, self.src_channels) {
+            Ok(()) => {
+                self.needs_reinit.store(false, Ordering::Release);
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
     }
 }
 

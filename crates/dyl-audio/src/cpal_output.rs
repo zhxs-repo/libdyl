@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 
 use crate::clock::AudioClock;
@@ -30,6 +30,11 @@ pub struct CpalOutput {
     converter: AudioConverter,
     /// 转换结果的复用缓冲：音频路径上不允许逐帧分配
     scratch: Vec<f32>,
+    /// 设备变化标志：cpal error callback 设置，audio_output_loop 检测并调用 reinit
+    needs_reinit: Arc<AtomicBool>,
+    /// 源采样率/声道数：reinit 时用它们重新初始化
+    src_sample_rate: u32,
+    src_channels: u32,
 }
 
 /// Ring buffer 容量上限：约 1 秒的立体声 48kHz 采样
@@ -51,6 +56,9 @@ impl CpalOutput {
             // 未 init 前按 1:1 透传（单测直接写帧，不经过设备）
             converter: AudioConverter::new(0, 1, 0, 1),
             scratch: Vec::new(),
+            needs_reinit: Arc::new(AtomicBool::new(false)),
+            src_sample_rate: 0,
+            src_channels: 0,
         }
     }
 
@@ -87,6 +95,9 @@ impl Default for CpalOutput {
 
 impl AudioOutput for CpalOutput {
     fn init(&mut self, sample_rate: u32, channels: u32) -> Result<()> {
+        self.src_sample_rate = sample_rate;
+        self.src_channels = channels;
+
         let host = cpal::default_host();
         let device = host
             .default_output_device()
@@ -131,6 +142,8 @@ impl AudioOutput for CpalOutput {
         let out_channels = config.channels.max(1) as usize;
         let clock_f32 = self.clock.clone();
         let clock_i16 = self.clock.clone();
+        let needs_reinit_f32 = self.needs_reinit.clone();
+        let needs_reinit_i16 = self.needs_reinit.clone();
 
         // 根据设备支持的采样格式构建流
         let stream = match device_format {
@@ -144,7 +157,10 @@ impl AudioOutput for CpalOutput {
                     }
                     clock_f32.on_consume((data.len() / out_channels) as u64);
                 },
-                move |err| tracing::error!("cpal output stream error: {}", err),
+                move |err| {
+                    tracing::error!("cpal output stream error: {}", err);
+                    needs_reinit_f32.store(true, Ordering::Release);
+                },
                 None,
             ),
             SampleFormat::I16 => device.build_output_stream(
@@ -158,7 +174,10 @@ impl AudioOutput for CpalOutput {
                     }
                     clock_i16.on_consume((data.len() / out_channels) as u64);
                 },
-                move |err| tracing::error!("cpal output stream error: {}", err),
+                move |err| {
+                    tracing::error!("cpal output stream error: {}", err);
+                    needs_reinit_i16.store(true, Ordering::Release);
+                },
                 None,
             ),
             _ => {
@@ -282,6 +301,26 @@ impl AudioOutput for CpalOutput {
     fn set_speed_arc(&mut self, speed: Arc<AtomicU32>) {
         self.speed = speed.clone();
         self.clock.set_speed_arc(speed);
+    }
+
+    fn needs_reinit(&self) -> bool {
+        self.needs_reinit.load(Ordering::Acquire)
+    }
+
+    fn reinit(&mut self) -> Result<()> {
+        tracing::info!("CpalOutput::reinit: rebuilding after device change");
+        if let Some(stream) = self.stream.take() {
+            let _ = stream.pause();
+        }
+        self.buffer.lock().clear();
+        self.clock.reset();
+        match self.init(self.src_sample_rate, self.src_channels) {
+            Ok(()) => {
+                self.needs_reinit.store(false, Ordering::Release);
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
     }
 }
 

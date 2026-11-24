@@ -398,6 +398,29 @@ pub fn audio_output_loop(
             audio_output.flush();
         }
 
+        // 设备变化：cpal/AAudio 的 error callback 设置了 needs_reinit flag
+        //（耳机拔插、蓝牙断开、USB 设备移除等）。检测到后重建音频输出连接：
+        // drop 旧 stream → 重新获取默认设备 → 建新 stream。
+        // 缓冲、转换器、时钟在 reinit 内部已重置，pending 是源帧可以保留。
+        if audio_output.needs_reinit() {
+            tracing::info!("audio_output_loop: device change detected, reinit");
+            pending = None;
+            stall_reported = false;
+            match audio_output.reinit() {
+                Ok(()) => {
+                    if let Some(clock) = &clock {
+                        clock.set_generation(current_gen);
+                    }
+                    playing_since = Instant::now();
+                }
+                Err(e) => {
+                    tracing::warn!("audio_output_loop: reinit failed: {}, will retry", e);
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+            }
+            continue;
+        }
+
         // 背压：设备没空间就攥着这一帧等它，既不丢采样（丢采样会让音频一路冲到
         // 文件末尾、主时钟越过视频好几秒），也不在 write 里长阻塞
         // （暂停 / seek / shutdown 必须能被及时看到）
