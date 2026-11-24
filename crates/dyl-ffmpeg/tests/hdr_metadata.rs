@@ -48,7 +48,7 @@ fn pq_stream_carries_transfer_metadata_to_frames() {
     let video_idx = info.video_stream_index.expect("video stream");
     let ctx = demuxer.take_video_codec_context().expect("video ctx");
     let mut decoder =
-        FfmpegVideoDecoder::with_policy(ctx, Policy::SoftwareOnly).expect("video decoder");
+        FfmpegVideoDecoder::with_policy(ctx, Policy::SoftwareOnly, None).expect("video decoder");
 
     let mut checked = 0usize;
     while checked < 10 {

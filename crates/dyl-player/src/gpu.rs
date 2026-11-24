@@ -57,7 +57,7 @@ impl GpuContext {
         let limits = wgpu::Limits::default().using_resolution(adapter.limits());
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("dyl_player_device"),
-            required_features: wgpu::Features::empty(),
+            required_features: dyl_render::compositor::gpu_texture_features(&adapter),
             required_limits: limits.clone(),
             experimental_features: Default::default(),
             memory_hints: Default::default(),

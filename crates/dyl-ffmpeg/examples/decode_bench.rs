@@ -5,7 +5,7 @@
 //! 素材要按小时计；诊断"4K 硬解回传是否拖垮实时播放"只需要前 N 秒。
 //!
 //! 运行：
-//! `cargo run -p dyl-ffmpeg --release --example decode_bench -- <file> [auto|soft|设备名] [seconds]`
+//! `cargo run -p dyl-ffmpeg --release --example decode_bench -- <file> [auto|soft|zero_copy|设备名] [seconds]`
 //!
 //! 口径：忙时包含 FFmpeg 解码、（硬解时）`av_hwframe_transfer_data` 回传、
 //! 10-bit 降位深与 `VideoFrame.planes` 的 `to_vec()` 拷贝——即管线解码线程
@@ -64,7 +64,7 @@ fn run(file: &str, policy: Policy, seconds: f64) -> Result<()> {
     let context = demuxer
         .take_video_codec_context()
         .ok_or_else(|| DylError::Demux("no video codec context".into()))?;
-    let mut decoder = FfmpegVideoDecoder::with_policy(context, policy)?;
+    let mut decoder = FfmpegVideoDecoder::with_policy(context, policy, None)?;
     println!(
         "{} {}x{} {:.2}fps @ {file} (策略 {policy:?}, 时长上限 {seconds}s)",
         info.video_codec_id.map(|c| c.label()).unwrap_or("unknown"),

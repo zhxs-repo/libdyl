@@ -325,6 +325,7 @@ mod tests {
             color_range: range,
             color_transfer: dyl_ffmpeg::ColorTransfer::Sdr,
             planes: vec![],
+            gpu_texture: None,
         }
     }
 

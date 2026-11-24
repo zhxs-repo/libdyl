@@ -17,6 +17,7 @@ use dyl_core::contract::{
     SubtitleSnapshot, SurfaceAttached, SurfaceDescriptor, SurfaceDetached, SurfaceResized,
     SurfaceStatus, SyncConfig, TrackKind, Upscaler, SCHEMA_VERSION,
 };
+use dyl_ffmpeg::GpuDeviceHandle;
 use dyl_pipeline::{Pipeline, PipelineEventMsg};
 use dyl_render::{NullOutput, OutputSlot, OutputStats, OverlayClock, VideoOutput};
 use parking_lot::{Mutex, RwLock};
@@ -87,6 +88,15 @@ pub(crate) struct EngineShared {
     orphan_pipelines: Mutex<Vec<Arc<Pipeline>>>,
     /// detach 失败时原生句柄仍归内核所有，留到销毁阶段再释放
     retired_outputs: Mutex<Vec<Box<dyn VideoOutput>>>,
+    /// v2 零拷贝路径：从 ExternalRenderer 的 wgpu Dx12 后端提取的 GPU 设备句柄。
+    /// `attach_surface()` 时写入，`load.rs build()` 时读取传给 `Pipeline::start()`。
+    pub(crate) gpu_device: Mutex<Option<GpuDeviceHandle>>,
+    /// 当前管线的 GPU 纹理导入失败标志。
+    ///
+    /// `Pipeline::start()` 创建标志后由 `load.rs` 写入此处；`attach_surface()`
+    /// reattach 时把它传给新 `ExternalRenderer`，使新渲染线程仍能通知解码线程
+    /// 回退。`detach_surface()` 清空此值。
+    pub(crate) gpu_texture_disabled: Mutex<Option<Arc<AtomicBool>>>,
     shutting_down: AtomicBool,
 }
 
@@ -148,6 +158,8 @@ impl EngineShared {
             retired: Mutex::new(Vec::new()),
             orphan_pipelines: Mutex::new(Vec::new()),
             retired_outputs: Mutex::new(Vec::new()),
+            gpu_device: Mutex::new(None),
+            gpu_texture_disabled: Mutex::new(None),
             shutting_down: AtomicBool::new(false),
         }
     }
@@ -356,8 +368,18 @@ impl Engine {
         let scale_factor = desc.scale_factor();
 
         let _guard = self.shared.surface_lock.lock();
-        let renderer = create_output(handle, &self.shared.overlays, self.shared.upscaler())?;
+        let mut renderer = create_output(handle, &self.shared.overlays, self.shared.upscaler())?;
+        let gpu_device = renderer.gpu_device_handle();
+
+        // reattach：在 replace 之前注入标志，消除竞态窗口——
+        // 渲染线程先处理 ctrl_rx 通道命令再处理帧提交，故在 replace 前发 SetGpuTextureDisabledFlag
+        // 可保证渲染线程在处理任何帧之前收到正确的标志
+        if let Some(flag) = self.shared.gpu_texture_disabled.lock().clone() {
+            renderer.set_gpu_texture_disabled_flag(flag);
+        }
+
         let old = self.shared.output.replace(Box::new(renderer));
+        *self.shared.gpu_device.lock() = gpu_device;
         *self.shared.surface.lock() = SurfaceRuntime::attached(kind, width, height, scale_factor);
         self.retire_replaced_output(old, "attach");
 
@@ -386,6 +408,8 @@ impl Engine {
                     runtime.status = SurfaceStatus::Detached;
                     runtime.kind
                 };
+                *self.shared.gpu_device.lock() = None;
+                *self.shared.gpu_texture_disabled.lock() = None;
                 if let Some(kind) = kind {
                     self.notify_control(Some(Event::SurfaceDetached(SurfaceDetached { kind })));
                 }

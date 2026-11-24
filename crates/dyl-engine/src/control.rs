@@ -585,8 +585,17 @@ impl ControlState {
         let op = CommandOp::SetDecodeMode;
         if mode == self.decode_mode {
             // 幂等：重复设置同一种方式不重开管线
-            self.complete_ok(request_id, op);
-            return;
+            // 例外：ZeroCopy 可能被降级为 Auto（如未 attach surface 时 load），
+            // 此时 decode_mode 已是 ZeroCopy 但管线实际未运行零拷贝，需要重开
+            if mode != DecodeMode::ZeroCopy
+                || self
+                    .pipeline
+                    .as_ref()
+                    .is_some_and(|p| p.decode_is_zero_copy())
+            {
+                self.complete_ok(request_id, op);
+                return;
+            }
         }
         self.decode_mode = mode;
 
@@ -756,8 +765,6 @@ impl ControlState {
         self.complete_ok(request_id, op);
     }
 
-    /// 上采样是纯渲染选项：不改管线、不重开 Surface，下一帧即生效。
-    /// 设置同时存进 EngineShared，使后续 attach_surface 创建的新渲染器继承它。
     fn cmd_set_upscale(&mut self, request_id: u64, upscaler: Upscaler) {
         let op = CommandOp::SetUpscale;
         self.shared.set_upscaler(upscaler);
@@ -1415,7 +1422,18 @@ impl ControlState {
             .as_ref()
             .and_then(|pipeline| pipeline.decode_device())
         {
-            Some(device) => (DecodeBackend::Hardware, Some(device)),
+            Some(device) => {
+                let is_zc = self
+                    .pipeline
+                    .as_ref()
+                    .map(|p| p.decode_is_zero_copy())
+                    .unwrap_or(false);
+                if is_zc {
+                    (DecodeBackend::ZeroCopy, Some(device))
+                } else {
+                    (DecodeBackend::Hardware, Some(device))
+                }
+            }
             None => (DecodeBackend::Software, None),
         };
         let snapshot = Snapshot {

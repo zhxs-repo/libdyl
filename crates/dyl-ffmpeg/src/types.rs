@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 pub enum PixelFormat {
     Yuv420p,
     Nv12,
+    P010,
     Rgb24,
     Bgra,
     Unknown,
@@ -15,6 +16,7 @@ impl From<ffmpeg_next::format::Pixel> for PixelFormat {
         match p {
             ffmpeg_next::format::Pixel::YUV420P => PixelFormat::Yuv420p,
             ffmpeg_next::format::Pixel::NV12 => PixelFormat::Nv12,
+            ffmpeg_next::format::Pixel::P010LE => PixelFormat::P010,
             ffmpeg_next::format::Pixel::RGB24 => PixelFormat::Rgb24,
             ffmpeg_next::format::Pixel::BGRA => PixelFormat::Bgra,
             _ => PixelFormat::Unknown,
@@ -27,6 +29,7 @@ impl From<PixelFormat> for ffmpeg_next::format::Pixel {
         match p {
             PixelFormat::Yuv420p => ffmpeg_next::format::Pixel::YUV420P,
             PixelFormat::Nv12 => ffmpeg_next::format::Pixel::NV12,
+            PixelFormat::P010 => ffmpeg_next::format::Pixel::P010LE,
             PixelFormat::Rgb24 => ffmpeg_next::format::Pixel::RGB24,
             PixelFormat::Bgra => ffmpeg_next::format::Pixel::BGRA,
             PixelFormat::Unknown => ffmpeg_next::format::Pixel::None,
@@ -342,6 +345,45 @@ pub fn display_size(width: u32, height: u32, sar_num: i32, sar_den: i32) -> (u32
     (scaled.max(1).min(u32::MAX as u64) as u32, height)
 }
 
+/// GPU 纹理像素格式 — 对应 wgpu multi-planar 格式
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuPixelFormat {
+    /// 8-bit NV12：Plane0=R8Unorm(Y), Plane1=Rg8Unorm(UV)
+    Nv12,
+    /// 10-bit P010：Plane0=R16Unorm(Y), Plane1=Rg16Unorm(UV)
+    P010,
+}
+
+/// GPU 纹理资源 — 跨 crate 传递的零拷贝纹理引用
+#[cfg(target_os = "windows")]
+#[derive(Debug, Clone)]
+pub enum GpuTextureResource {
+    /// D3D12VA 解码输出的 ID3D12Resource（同一 ID3D12Device 上）
+    D3D12Resource {
+        resource: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+        fence: windows::Win32::Graphics::Direct3D12::ID3D12Fence,
+        fence_value: u64,
+        /// 持有 FFmpeg 帧池 `AVBufferRef`，防止帧池复用同一 surface 导致花屏
+        frame_buf: crate::hwaccel::FrameBufGuard,
+    },
+}
+
+#[cfg(not(target_os = "windows"))]
+#[derive(Debug, Clone)]
+pub enum GpuTextureResource {
+    Unavailable,
+}
+
+/// GPU 纹理句柄 — 当 `VideoFrame.gpu_texture` 为 `Some` 时，
+/// 渲染通路直接使用此句柄导入的 wgpu Texture，不读 `planes`
+#[derive(Debug, Clone)]
+pub struct GpuTextureHandle {
+    pub width: u32,
+    pub height: u32,
+    pub format: GpuPixelFormat,
+    pub resource: GpuTextureResource,
+}
+
 /// 解码后的视频帧
 #[derive(Debug, Clone)]
 pub struct VideoFrame {
@@ -367,8 +409,10 @@ pub struct VideoFrame {
     pub color_range: ColorRange,
     /// 传输函数（未标注按 SDR）；PQ 帧在渲染端做 HDR→SDR 色调映射
     pub color_transfer: ColorTransfer,
-    /// 平面数据（Y, U, V 或 Y, UV）
+    /// CPU 平面数据（Y, U, V 或 Y, UV）— v1 路径使用，v2 路径为空
     pub planes: Vec<PlaneData>,
+    /// GPU 纹理句柄 — v2 零拷贝路径使用，v1 路径为 `None`
+    pub gpu_texture: Option<GpuTextureHandle>,
 }
 
 /// 解码后的音频帧
@@ -802,6 +846,7 @@ mod tests {
                     stride: 960,
                 },
             ],
+            gpu_texture: None,
         };
         assert_eq!(frame.planes.len(), 3);
         assert_eq!(frame.width, 1920);
@@ -857,6 +902,7 @@ mod tests {
             color_range: ColorRange::Unspecified,
             color_transfer: ColorTransfer::Sdr,
             planes: vec![],
+            gpu_texture: None,
         };
         assert_eq!(frame.pts, None);
         assert_eq!(frame.pts_secs(), None);
@@ -891,6 +937,7 @@ mod tests {
             color_range: ColorRange::Unspecified,
             color_transfer: ColorTransfer::Sdr,
             planes: vec![],
+            gpu_texture: None,
         };
         assert_eq!(frame.pts_secs(), Some(0.0));
     }
@@ -966,6 +1013,7 @@ mod tests {
             color_range: range,
             color_transfer: ColorTransfer::Sdr,
             planes: vec![],
+            gpu_texture: None,
         }
     }
 

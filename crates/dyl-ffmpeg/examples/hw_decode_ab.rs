@@ -132,7 +132,7 @@ impl Lane {
         let context = demuxer
             .take_video_codec_context()
             .ok_or_else(|| DylError::Demux("拿不到视频 CodecContext".into()))?;
-        let decoder = FfmpegVideoDecoder::with_policy(context, policy)?;
+        let decoder = FfmpegVideoDecoder::with_policy(context, policy, None)?;
         Ok(Self {
             demuxer,
             decoder,

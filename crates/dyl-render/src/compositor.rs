@@ -8,9 +8,12 @@
 
 use std::borrow::Cow;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use dyl_core::{DylError, Result};
+#[cfg(target_os = "windows")]
+use dyl_ffmpeg::{GpuPixelFormat, GpuTextureHandle, GpuTextureResource};
 use dyl_ffmpeg::{PixelFormat, VideoFrame};
 use wgpu;
 
@@ -42,6 +45,26 @@ pub fn frame_size_error(width: u32, height: u32, max_dimension: u32) -> Option<D
         )));
     }
     None
+}
+
+/// v2 GPU 纹理零拷贝路径所需的 wgpu features（NV12/P010 multi-planar 格式）
+///
+/// 只请求 adapter 实际支持的 features，避免在 Vulkan/GLES 后端上 request_device 失败。
+pub fn gpu_texture_features(adapter: &wgpu::Adapter) -> wgpu::Features {
+    let mut features = wgpu::Features::empty();
+    if adapter
+        .features()
+        .contains(wgpu::Features::TEXTURE_FORMAT_NV12)
+    {
+        features |= wgpu::Features::TEXTURE_FORMAT_NV12;
+    }
+    if adapter
+        .features()
+        .contains(wgpu::Features::TEXTURE_FORMAT_P010)
+    {
+        features |= wgpu::Features::TEXTURE_FORMAT_P010;
+    }
+    features
 }
 
 struct FrameQueue {
@@ -115,6 +138,23 @@ pub struct FrameCompositor {
     upscale: crate::upscale::UpscaleConfig,
     /// HDR→SDR 映射参数（默认 1000 nit 内容峰值 → 85 nit 电平）
     hdr: HdrTarget,
+    /// YUV 采样器（与 setup_yuv_pipeline 创建的 sampler 参数一致，
+    /// 用于 GPU 路径 bind group）
+    sampler: wgpu::Sampler,
+    /// v2 GPU 导入纹理 — 保持 wgpu Texture 存活，Drop 时 Release D3D12 resource
+    #[cfg(target_os = "windows")]
+    gpu_imported_texture: Option<wgpu::Texture>,
+    /// v2 GPU bind group — 使用导入纹理的 Plane0/Plane1 视图
+    #[cfg(target_os = "windows")]
+    gpu_bind_group: Option<wgpu::BindGroup>,
+    /// v2 GPU 纹理导入失败标志 — 渲染线程设置，解码线程检查。
+    /// 一旦 `texture_from_raw` 失败就置位，后续帧不再尝试 GPU 导入，
+    /// 解码线程检测到后清除 `hw_v2` 回退到 v1 回传路径。
+    gpu_texture_disabled: Arc<AtomicBool>,
+    /// 延迟释放队列 — 保留旧帧的 `Arc<VideoFrame>`，确保 v2 路径下
+    /// `FrameBufGuard`（持有 `AVBufferRef`）不在 GPU 提交完成前被释放。
+    /// 阈值 3 帧：60fps 下 ~50ms，足够 wgpu 完成 command queue 提交。
+    retired_frames: VecDeque<Arc<VideoFrame>>,
 }
 
 impl FrameCompositor {
@@ -140,6 +180,14 @@ impl FrameCompositor {
             wgpu::TextureFormat::Rgba16Float,
             "compositor_fsr_yuv",
         );
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("compositor_sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
         Self {
             device: device.clone(),
             queue: queue.clone(),
@@ -167,7 +215,19 @@ impl FrameCompositor {
             sgsr: crate::upscale::SgsrStage::new(device, surface_format),
             upscale: crate::upscale::UpscaleConfig::default(),
             hdr: HdrTarget::default(),
+            sampler,
+            #[cfg(target_os = "windows")]
+            gpu_imported_texture: None,
+            #[cfg(target_os = "windows")]
+            gpu_bind_group: None,
+            gpu_texture_disabled: Arc::new(AtomicBool::new(false)),
+            retired_frames: VecDeque::new(),
         }
+    }
+
+    /// 设置从 `Pipeline` 传来的共享标志，使渲染线程能通知解码线程回退 v2
+    pub fn set_gpu_texture_disabled_flag(&mut self, flag: Arc<AtomicBool>) {
+        self.gpu_texture_disabled = flag;
     }
 
     /// HDR 映射参数：内容峰值（默认 1000 nit）压到 `dst_peak_nits` 电平
@@ -285,7 +345,11 @@ impl FrameCompositor {
             Some(frame) => {
                 self.upload_frame(&frame);
                 let frame_pts = frame.pts_secs().unwrap_or(self.last_pts);
+                self.retired_frames.extend(self.last_frame.take());
                 self.last_frame = Some(frame);
+                while self.retired_frames.len() > 3 {
+                    self.retired_frames.pop_front();
+                }
                 self.overlay_clock.now_pts().max(frame_pts)
             }
             None if self.invalidated => self.overlay_clock.now_pts().max(self.last_pts),
@@ -323,8 +387,14 @@ impl FrameCompositor {
     pub fn clear_frame(&mut self) {
         self.pending_frames.clear();
         self.last_frame = None;
+        self.retired_frames.clear();
         self.last_pts = 0.0;
         self.invalidated = false;
+        #[cfg(target_os = "windows")]
+        {
+            self.gpu_imported_texture = None;
+            self.gpu_bind_group = None;
+        }
     }
 
     fn upload_frame(&mut self, frame: &Arc<VideoFrame>) {
@@ -366,6 +436,31 @@ impl FrameCompositor {
         // 矩阵系数与量程每帧更新：写错是画质错误而不是抖动
         self.queue
             .write_buffer(&self.color_params, 0, &color_params_bytes(frame, self.hdr));
+
+        #[cfg(target_os = "windows")]
+        if let Some(gpu_texture) = &frame.gpu_texture {
+            if self.gpu_texture_disabled.load(Ordering::Acquire) {
+                self.gpu_imported_texture = None;
+                self.gpu_bind_group = None;
+                return;
+            }
+            match self.use_gpu_texture(gpu_texture) {
+                Ok(()) => return,
+                Err(e) => {
+                    tracing::error!("FrameCompositor: GPU 纹理导入失败，回退 v1: {e}");
+                    self.gpu_texture_disabled.store(true, Ordering::Release);
+                    self.gpu_imported_texture = None;
+                    self.gpu_bind_group = None;
+                    return;
+                }
+            }
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            self.gpu_imported_texture = None;
+            self.gpu_bind_group = None;
+        }
 
         if let Some(y_plane) = frame.planes.first() {
             let (y_data, y_pitch) = aligned_rows(
@@ -465,6 +560,127 @@ impl FrameCompositor {
         }
     }
 
+    /// v2 零拷贝路径：从 D3D12VA 解码的 `ID3D12Resource` 创建 wgpu Texture，
+    /// 用 NV12/P010 multi-planar Plane0/Plane1 视图替换 Y/UV bind group。
+    ///
+    /// 同步流程（每帧）：
+    /// 1. `ID3D12CommandQueue::Wait(fence, fence_value)` — GPU 端等待解码完成
+    /// 2. `texture_from_raw` + `create_texture_from_hal` — 导入为 wgpu Texture
+    ///
+    /// 不需要 ResourceBarrier：FFmpeg 8.1 `ff_d3d12va_common_end_frame()` 在
+    /// DecodeFrame 后已将纹理从 `VIDEO_DECODE_WRITE` 切回 `COMMON`。fence 等待
+    /// 保证该屏障已在 GPU 端完成，故导入时纹理已处于 `COMMON` 状态。
+    ///
+    /// 引用计数：`resource.clone()` AddRef 一次，`texture_from_raw` 接管这个
+    /// clone 的所有权。wgpu Texture Drop → hal Texture Drop → `ID3D12Resource`
+    /// Drop → Release 一次。净效果：wgpu 持有的引用是 clone 出来的额外引用，
+    /// FFmpeg 帧池的原始引用不受影响。
+    #[cfg(target_os = "windows")]
+    fn use_gpu_texture(&mut self, handle: &GpuTextureHandle) -> Result<()> {
+        let GpuTextureResource::D3D12Resource {
+            resource,
+            fence,
+            fence_value,
+            ..
+        } = &handle.resource;
+
+        // 1. GPU 端 fence 等待：让 wgpu 命令队列等待解码 fence 达到 fence_value
+        {
+            let hal_queue_guard = unsafe { self.queue.as_hal::<wgpu_hal::dx12::Api>() }
+                .ok_or_else(|| DylError::Render("wgpu queue is not Dx12 backend".into()))?;
+            let raw_queue = hal_queue_guard.as_raw();
+            unsafe {
+                raw_queue
+                    .Wait(fence, *fence_value)
+                    .map_err(|e| DylError::Render(format!("ID3D12CommandQueue::Wait: {e}")))?;
+            }
+        }
+
+        // 2. 导入纹理到 wgpu
+        let wgpu_format = match handle.format {
+            GpuPixelFormat::Nv12 => wgpu::TextureFormat::NV12,
+            GpuPixelFormat::P010 => wgpu::TextureFormat::P010,
+        };
+
+        let hal_texture = {
+            let _hal_device_guard = unsafe { self.device.as_hal::<wgpu_hal::dx12::Api>() }
+                .ok_or_else(|| DylError::Render("wgpu device is not Dx12 backend".into()))?;
+
+            unsafe {
+                wgpu_hal::dx12::Device::texture_from_raw(
+                    resource.clone(),
+                    wgpu_format,
+                    wgpu::TextureDimension::D2,
+                    wgpu::Extent3d {
+                        width: handle.width,
+                        height: handle.height,
+                        depth_or_array_layers: 1,
+                    },
+                    1,
+                    1,
+                )
+            }
+        };
+
+        let texture = unsafe {
+            self.device.create_texture_from_hal::<wgpu_hal::dx12::Api>(
+                hal_texture,
+                &wgpu::TextureDescriptor {
+                    label: Some("gpu_imported_texture"),
+                    size: wgpu::Extent3d {
+                        width: handle.width,
+                        height: handle.height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu_format,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                },
+            )
+        };
+
+        let y_view = texture.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("gpu_y_view"),
+            aspect: wgpu::TextureAspect::Plane0,
+            ..Default::default()
+        });
+        let uv_view = texture.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("gpu_uv_view"),
+            aspect: wgpu::TextureAspect::Plane1,
+            ..Default::default()
+        });
+
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("gpu_bind_group"),
+            layout: &self.yuv_bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&y_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&uv_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: self.color_params.as_entire_binding(),
+                },
+            ],
+        });
+
+        self.gpu_imported_texture = Some(texture);
+        self.gpu_bind_group = Some(bind_group);
+        Ok(())
+    }
+
     fn render_scene(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -480,6 +696,11 @@ impl FrameCompositor {
                 (rect.2 as u32, rect.3 as u32),
             );
 
+        #[cfg(target_os = "windows")]
+        let bind_group = self.gpu_bind_group.as_ref().unwrap_or(&self.bind_group);
+        #[cfg(not(target_os = "windows"))]
+        let bind_group = &self.bind_group;
+
         if upscale && self.video_width > 0 && self.video_height > 0 {
             match self.upscale.upscaler {
                 crate::upscale::Upscaler::Fsr1 => {
@@ -489,7 +710,7 @@ impl FrameCompositor {
                         encoder,
                         view,
                         &self.fsr_yuv_pipeline,
-                        &self.bind_group,
+                        bind_group,
                         (self.video_width, self.video_height),
                         rect,
                         self.upscale.rcas_stops,
@@ -502,7 +723,7 @@ impl FrameCompositor {
                         encoder,
                         view,
                         &self.fsr_yuv_pipeline,
-                        &self.bind_group,
+                        bind_group,
                         (self.video_width, self.video_height),
                         rect,
                         self.upscale.edge_sharpness,
@@ -528,7 +749,7 @@ impl FrameCompositor {
             if self.video_width > 0 && self.video_height > 0 {
                 let (x, y, w, h) = rect;
                 pass.set_pipeline(&self.render_pipeline);
-                pass.set_bind_group(0, &self.bind_group, &[]);
+                pass.set_bind_group(0, bind_group, &[]);
                 pass.set_viewport(x, y, w, h, 0.0, 1.0);
                 pass.draw(0..4, 0..1);
             }
@@ -591,6 +812,7 @@ mod tests {
             color_range: ColorRange::Unspecified,
             color_transfer: dyl_ffmpeg::ColorTransfer::Sdr,
             planes: vec![],
+            gpu_texture: None,
             pts,
             time_base: dyl_ffmpeg::time_base(1, 1000),
         }

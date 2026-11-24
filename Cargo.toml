@@ -27,7 +27,7 @@ ffmpeg-next = { version = "8.1", default-features = false, features = ["codec", 
 # `windows` crates does not satisfy the same `Param` bound. cpal >= 0.18 depends on
 # `windows ^0.62`, which keeps that edge unified; do not downgrade cpal below 0.18
 # without re-checking `cargo tree -i windows`.
-wgpu = { version = "29", default-features = false, features = ["std", "parking_lot", "vulkan", "metal", "gles", "wgsl", "dx12"] }
+wgpu = { version = "29", default-features = false, features = ["std", "parking_lot", "vulkan", "metal", "gles", "wgsl", "dx12", "wgpu-core"] }
 # 0.18 (not 0.15) because `dx12` needs one `windows` version across the graph; see
 # the wgpu feature note above. API delta: config passed by value, `DeviceTrait::description`.
 cpal = "0.18"

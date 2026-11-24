@@ -54,7 +54,8 @@ enum SeekMode {
 /// 解码方式。
 enum DecodeMode {
   software('software'),
-  auto('auto');
+  auto('auto'),
+  zeroCopy('zero_copy');
 
   const DecodeMode(this.wire);
 
@@ -67,7 +68,8 @@ enum DecodeMode {
 /// 实际生效的解码后端。
 enum DecodeBackend {
   software('software'),
-  hardware('hardware');
+  hardware('hardware'),
+  zeroCopy('zero_copy');
 
   const DecodeBackend(this.wire);
 
@@ -310,7 +312,7 @@ class AbiVersion {
         patch: _int(json['patch']),
       );
 
-  static const current = AbiVersion(major: 0, minor: 7, patch: 0);
+  static const current = AbiVersion(major: 0, minor: 8, patch: 0);
 
   final int major;
   final int minor;

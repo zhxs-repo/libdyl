@@ -42,6 +42,14 @@ impl AbiVersion {
         patch: 0,
     };
 
+    /// `0.8.0`：`DecodeMode` 增加 `zero_copy`；`DecodeBackend` 增加 `zero_copy`；
+    /// `set_decode_mode` 命令接受 `zero_copy` 值；快照 `decode.backend` 可报 `zero_copy`。
+    pub const V0_8_0: Self = Self {
+        major: 0,
+        minor: 8,
+        patch: 0,
+    };
+
     /// `(major<<16)|(minor<<8)|patch`，与 `dyl_abi_version()` 一致。
     pub const fn packed(self) -> u32 {
         ((self.major as u32) << 16) | ((self.minor as u32) << 8) | self.patch as u32

@@ -2,10 +2,13 @@
 //!
 //! Pipeline 只认识 [`OutputSlot`]：它把同步后的帧提交进去，不关心背后是
 //! 外部 Surface 渲染器、宿主合成器还是无 Surface 时的 [`NullOutput`]。
-//! Surface 的创建、替换、分离由引擎在 slot 上原子换出，因此 load 与 surface
-//! 的先后顺序互不依赖。
+//! Surface 的创建、替换、分离由引擎在 slot 上原子换出。
+//!
+//! **前置条件**：`zero_copy` 解码模式需要 `attach_surface` 先于 `load_file`，
+//! 因为 v2 零拷贝路径依赖 `attach_surface` 提取的 GPU 设备句柄。若 `load`
+//! 早于 `attach`，引擎会告警并回退到 `auto` 模式（v1 硬解 + 回传）。
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use dyl_core::Result;
@@ -198,6 +201,13 @@ pub trait VideoOutput: Send {
     fn take_surface_lost(&mut self) -> bool {
         false
     }
+
+    /// 设置 v2 GPU 纹理导入失败的共享标志。
+    ///
+    /// 渲染线程发现 `texture_from_raw` 失败时设置此标志，解码线程检测到后
+    /// 清除 `hw_v2` 回退到 v1 回传路径。只有持有 `FrameCompositor` 的输出
+    /// （`ExternalRenderer`）需要响应。
+    fn set_gpu_texture_disabled_flag(&mut self, _flag: Arc<AtomicBool>) {}
 }
 
 /// 无 Surface 时的输出：丢帧，音频与主时钟照常前进。
@@ -287,6 +297,11 @@ impl OutputSlot {
         self.output.lock().take_surface_lost()
     }
 
+    /// 设置 v2 GPU 纹理导入失败的共享标志（由 `Pipeline::start` 调用）
+    pub fn set_gpu_texture_disabled_flag(&self, flag: Arc<AtomicBool>) {
+        self.output.lock().set_gpu_texture_disabled_flag(flag);
+    }
+
     /// 换出新输出。返回的旧输出由调用方决定 `detach` 与 drop 时机。
     pub fn replace(&self, next: Box<dyn VideoOutput>) -> Box<dyn VideoOutput> {
         std::mem::replace(&mut *self.output.lock(), next)
@@ -310,6 +325,7 @@ mod tests {
             color_range: ColorRange::Unspecified,
             color_transfer: dyl_ffmpeg::ColorTransfer::Sdr,
             planes: vec![],
+            gpu_texture: None,
             pts: Some(0),
             time_base: dyl_ffmpeg::time_base(1, 1000),
         }

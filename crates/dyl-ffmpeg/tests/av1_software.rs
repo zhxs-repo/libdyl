@@ -49,7 +49,8 @@ fn decode_all(policy: Policy) -> Option<usize> {
 
     let video_idx = info.video_stream_index.expect("video stream");
     let ctx = demuxer.take_video_codec_context().expect("video context");
-    let mut decoder = FfmpegVideoDecoder::with_policy(ctx, policy).expect("AV1 decoder must open");
+    let mut decoder =
+        FfmpegVideoDecoder::with_policy(ctx, policy, None).expect("AV1 decoder must open");
     if policy == Policy::SoftwareOnly {
         assert!(
             decoder.hardware_device().is_none(),

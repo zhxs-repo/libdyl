@@ -263,7 +263,7 @@ fn switching_decode_while_playing_keeps_the_position_and_events_unique() {
         snapshot.decode.backend, snapshot.decode.device
     );
     match snapshot.decode.backend {
-        DecodeBackend::Hardware => assert!(
+        DecodeBackend::Hardware | DecodeBackend::ZeroCopy => assert!(
             snapshot.decode.device.is_some(),
             "硬解生效时必须报告实际设备"
         ),

@@ -508,6 +508,7 @@ fn decode_mode_label(mode: DecodeMode) -> &'static str {
     match mode {
         DecodeMode::Software => "软解",
         DecodeMode::Auto => "硬解（自动）",
+        DecodeMode::ZeroCopy => "硬解（零拷贝）",
     }
 }
 
@@ -516,6 +517,8 @@ fn decode_label(decode: &DecodeSnapshot) -> String {
     match (decode.backend, decode.device.as_deref()) {
         (DecodeBackend::Hardware, Some(device)) => format!("硬解 {device}"),
         (DecodeBackend::Hardware, None) => "硬解".to_string(),
+        (DecodeBackend::ZeroCopy, Some(device)) => format!("零拷贝 {device}"),
+        (DecodeBackend::ZeroCopy, None) => "零拷贝".to_string(),
         (DecodeBackend::Software, _) => "软解".to_string(),
     }
 }

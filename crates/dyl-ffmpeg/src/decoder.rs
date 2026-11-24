@@ -1,6 +1,6 @@
 use std::time::Instant;
 
-use crate::hwaccel::{self, HwPlan, Policy};
+use crate::hwaccel::{self, HwDeviceV2, HwPlan, Policy};
 use crate::types::*;
 use dyl_core::{DylError, Result};
 use ffmpeg_next::codec::packet::Ref;
@@ -32,6 +32,16 @@ pub trait VideoDecoder: Send {
     /// 取走一条运行时通知（如硬解吞吐不足已回退软解），取后清空
     fn take_notice(&mut self) -> Option<DecoderNotice> {
         None
+    }
+
+    /// 渲染线程发现 GPU 纹理导入失败时，通过共享标志通知解码线程清除 v2
+    /// 零拷贝路径，后续帧回退到 v1 回传路径（`read_back_frame`）。
+    /// 默认空操作：只有 `FfmpegVideoDecoder` 在 v2 路径下才需要响应。
+    fn disable_hw_v2(&mut self) {}
+
+    /// 当前是否在 v2 零拷贝路径上（D3D12VA → wgpu 纹理导入）
+    fn is_zero_copy(&self) -> bool {
+        false
     }
 }
 
@@ -185,6 +195,13 @@ pub struct FfmpegVideoDecoder {
     pkt_timebase: ffmpeg_next::Rational,
     /// 硬解方案；`None` = 这一路是软解（GPU 设备路线，Windows 等）
     hw: Option<HwPlan>,
+    /// v2 零拷贝硬解设备；`Some` 时解码帧走 `import_gpu_frame` 路径，
+    /// `VideoFrame.gpu_texture` 携带 D3D12 纹理句柄，不回传 CPU。
+    /// 即使 `v2_disabled = true` 也保留 `Some`，以便 `hardware_device()` 报告真实设备名。
+    hw_v2: Option<HwDeviceV2>,
+    /// v2 导入失败或渲染线程要求禁用后置位；后续帧走 v1 回传路径，
+    /// 但 `hw_v2` 仍保留以报告设备名
+    v2_disabled: bool,
     /// Android MediaCodec 硬解的设备名；`Some` = 这一路是 mediacodec 解码器，
     /// 它直接输出 CPU 帧（不走 `hw` 的 GPU 回传）。快照据此报 `hardware`。
     mediacodec_device: Option<String>,
@@ -208,6 +225,8 @@ impl FfmpegVideoDecoder {
             conversion: None,
             pkt_timebase: ffmpeg_next::Rational::new(0, 1),
             hw: None,
+            hw_v2: None,
+            v2_disabled: false,
             mediacodec_device: None,
             cpu_frame: ffmpeg_next::frame::Video::empty(),
             configured: None,
@@ -220,7 +239,7 @@ impl FfmpegVideoDecoder {
 
     /// 从 CodecContext 创建已配置的解码器（策略取自 `DYL_HW_DECODE`，缺省纯软解）
     pub fn from_stream_context(ctx: ffmpeg_next::codec::Context) -> Result<Self> {
-        Self::with_policy(ctx, Policy::from_env())
+        Self::with_policy(ctx, Policy::from_env(), None)
     }
 
     /// 按指定策略创建
@@ -229,11 +248,19 @@ impl FfmpegVideoDecoder {
     /// `avcodec_open2()` 之前多装两样东西——`hw_device_ctx` 与 `get_format`，
     /// 而打开解码器正是那一次 `avcodec_open2`。
     ///
+    /// `hw_v2` 为 `Some` 时走 v2 零拷贝路径：用共享的 `ID3D12Device` 创建
+    /// D3D12VA 设备上下文，解码帧直接导入 wgpu Dx12 后端，不回传 CPU。
+    /// v2 失败时回退到 `policy` 指定的 v1 路径。
+    ///
     /// AV1 的软解是唯一需要显式选解码器的编码：FFmpeg 内置 `av1` 只做硬件
     /// 解码，软解必须挑 `libdav1d` / `libaom-av1`（见 [`open_software_av1`]）。
     /// [`Policy::Auto`] 下硬解打开失败时回退软解：`avcodec_get_hw_config` 只说明
     /// 解码器**声明**了该设备，GPU 是否真支持这个编码要到 `avcodec_open2` 才知道。
-    pub fn with_policy(mut ctx: ffmpeg_next::codec::Context, policy: Policy) -> Result<Self> {
+    pub fn with_policy(
+        mut ctx: ffmpeg_next::codec::Context,
+        policy: Policy,
+        hw_v2: Option<HwDeviceV2>,
+    ) -> Result<Self> {
         let is_av1 = ctx.id() == ffmpeg_next::codec::Id::AV1;
         // FFmpeg 的 `threads` 默认是 1；CLI 的"自动"其实是它自己另设的。4K10
         // 单线程解码只有 ~20fps，帧线程按 CPU 数开（0 = auto）后软解快 3× 以上，
@@ -278,6 +305,8 @@ impl FfmpegVideoDecoder {
                             conversion,
                             pkt_timebase,
                             hw: None,
+                            hw_v2: None,
+                            v2_disabled: false,
                             mediacodec_device: Some(device),
                             cpu_frame: ffmpeg_next::frame::Video::empty(),
                             // mediacodec 输出的就是 CPU 帧但格式到首帧才定（NV12/YUV420P
@@ -296,6 +325,54 @@ impl FfmpegVideoDecoder {
             }
         }
 
+        // v2 零拷贝路径：用共享的 ID3D12Device 创建 D3D12VA 设备上下文
+        if let Some(hw_v2) = hw_v2 {
+            let v2_fallback_parameters = Some(codec_parameters(&ctx)?);
+            match unsafe { hwaccel::install_v2(ctx.as_mut_ptr(), &hw_v2) } {
+                Ok(()) => match ctx.decoder().video() {
+                    Ok(video) => {
+                        tracing::info!(
+                            "FfmpegVideoDecoder v2 零拷贝: {}x{} (D3D12VA → wgpu)",
+                            video.width(),
+                            video.height()
+                        );
+                        let pkt_timebase = video.packet_time_base();
+                        return Ok(Self {
+                            decoder: Some(video),
+                            pixel_format: PixelFormat::Nv12,
+                            conversion: None,
+                            pkt_timebase,
+                            hw: None,
+                            hw_v2: Some(hw_v2),
+                            v2_disabled: false,
+                            mediacodec_device: None,
+                            cpu_frame: ffmpeg_next::frame::Video::empty(),
+                            configured: None,
+                            fallback: FallbackWatch::new(v2_fallback_parameters),
+                            await_key: false,
+                            fallback_fail_notified: false,
+                            notice: None,
+                        });
+                    }
+                    Err(e) => {
+                        tracing::warn!("hwaccel v2 打开失败（{e}），回退到 policy={policy:?}");
+                        let parameters = v2_fallback_parameters.as_ref().unwrap();
+                        ctx = ffmpeg_next::codec::Context::from_parameters(parameters.clone())
+                            .map_err(|e| {
+                                DylError::Decode(format!("rebuild context after v2 failure: {e}"))
+                            })?;
+                        ctx.set_threading(ffmpeg_next::codec::threading::Config {
+                            kind: ffmpeg_next::codec::threading::Type::Frame,
+                            count: 0,
+                        });
+                    }
+                },
+                Err(e) => {
+                    tracing::warn!("hwaccel v2 安装失败（{e}），回退到 policy={policy:?}");
+                }
+            }
+        }
+
         let mut plan = hwaccel::select(ffmpeg_next::ffi::AVCodecID::from(ctx.id()), policy);
         if let Some(plan) = plan.as_ref() {
             // SAFETY: 拿到的是本函数独占的 `Context` 的原始指针，且在打开解码器
@@ -304,11 +381,12 @@ impl FfmpegVideoDecoder {
         }
         // 硬解打开失败 / 运行中跟不上时都靠这份参数重建软解上下文；
         // 显式点名的设备不参与自动回退（用户点名要的设备不偷偷换掉）
-        let fallback_parameters = if plan.is_some() && matches!(policy, Policy::Auto) {
-            Some(codec_parameters(&ctx)?)
-        } else {
-            None
-        };
+        let fallback_parameters =
+            if plan.is_some() && matches!(policy, Policy::Auto | Policy::ZeroCopy) {
+                Some(codec_parameters(&ctx)?)
+            } else {
+                None
+            };
         let video = if is_av1 && plan.is_none() {
             open_software_av1(ctx)?
         } else {
@@ -370,6 +448,8 @@ impl FfmpegVideoDecoder {
             // 纯软解保持原样，打开时就定下，行为与接硬解之前逐字节一致
             configured: plan.is_none().then_some(open_source),
             hw: plan,
+            hw_v2: None,
+            v2_disabled: false,
             mediacodec_device: None,
             fallback: FallbackWatch::new(fallback_parameters),
             await_key: false,
@@ -454,6 +534,7 @@ impl FfmpegVideoDecoder {
         self.hw
             .as_ref()
             .map(HwPlan::device_name)
+            .or_else(|| self.hw_v2.as_ref().map(HwDeviceV2::device_name))
             .or_else(|| self.mediacodec_device.clone())
     }
 
@@ -497,6 +578,8 @@ impl FfmpegVideoDecoder {
         self.pkt_timebase = video.packet_time_base();
         self.decoder = Some(video);
         self.hw = None;
+        self.hw_v2 = None;
+        self.v2_disabled = false;
         self.mediacodec_device = None;
         // 源格式随后端改变（P010LE → YUV420P10LE 等），首帧会重新配对输出通路
         self.configured = None;
@@ -611,13 +694,16 @@ fn read_back_frame(
     if !is_hw_pixel(format) {
         return Ok(());
     }
-    let Some(plan) = plan else {
-        return Err(DylError::Decode(format!(
-            "decoder produced a hardware frame ({format:?}) with no hwaccel plan for this session; \
-             hardware frames carry platform handles, not pixels"
-        )));
+    // v2 回退路径：没有 v1 HwPlan 时，用帧池的 sw_format 作为回传目标格式。
+    // v2 解码器的帧池一定有 sw_format（NV12 或 P010LE），所以这里能取到。
+    let target = match plan {
+        Some(plan) => hwaccel::pool_sw_format(decoded).unwrap_or_else(|| plan.cpu_format()),
+        None => hwaccel::pool_sw_format(decoded).ok_or_else(|| {
+            DylError::Decode(format!(
+                "decoder produced a hardware frame ({format:?}) with no hwaccel plan and no pool sw_format"
+            ))
+        })?,
     };
-    let target = hwaccel::pool_sw_format(decoded).unwrap_or_else(|| plan.cpu_format());
     hwaccel::prepare_cpu_frame(dst, target, decoded.width(), decoded.height())?;
     hwaccel::transfer(dst, decoded)
 }
@@ -704,11 +790,23 @@ impl VideoDecoder for FfmpegVideoDecoder {
         self.hw
             .as_ref()
             .map(HwPlan::device_name)
+            .or_else(|| self.hw_v2.as_ref().map(HwDeviceV2::device_name))
             .or_else(|| self.mediacodec_device.clone())
     }
 
     fn take_notice(&mut self) -> Option<DecoderNotice> {
         self.notice.take()
+    }
+
+    fn disable_hw_v2(&mut self) {
+        if self.hw_v2.is_some() && !self.v2_disabled {
+            tracing::warn!("hwaccel v2: 渲染线程报告 GPU 纹理导入失败，回退到 v1 回传路径");
+            self.v2_disabled = true;
+        }
+    }
+
+    fn is_zero_copy(&self) -> bool {
+        self.hw_v2.is_some() && !self.v2_disabled
     }
 }
 
@@ -744,6 +842,64 @@ impl FfmpegVideoDecoder {
                 let (sar_num, sar_den) = frame_aspect_ratio(&frame, decoder);
                 // 硬件帧先回传成 CPU 字节：渲染通路只认 CPU 平面（方案 5.2）
                 let from_hw = is_hw_pixel(frame.format());
+                if from_hw && self.hw_v2.is_some() && !self.v2_disabled {
+                    let sw_format =
+                        hwaccel::pool_sw_format(&frame).unwrap_or(ffmpeg_next::format::Pixel::NV12);
+                    match import_gpu_frame(&frame, sw_format) {
+                        Ok(gpu_texture) => {
+                            let pts = frame.pts();
+                            let color_space = match ColorSpace::from(frame.color_space()) {
+                                ColorSpace::Unspecified => ctx_space,
+                                s => s,
+                            };
+                            let color_primaries =
+                                match ColorPrimaries::from(frame.color_primaries()) {
+                                    ColorPrimaries::Unspecified => ctx_primaries,
+                                    p => p,
+                                };
+                            let color_range = match ColorRange::from(frame.color_range()) {
+                                ColorRange::Unspecified => ctx_range,
+                                r => r,
+                            };
+                            let color_transfer = match frame.color_transfer_characteristic() {
+                                ffmpeg_next::color::TransferCharacteristic::Unspecified => {
+                                    ctx_transfer
+                                }
+                                t => ColorTransfer::from(t),
+                            };
+                            let (display_width, display_height) =
+                                display_size(frame.width(), frame.height(), sar_num, sar_den);
+                            return Ok(Some(VideoFrame {
+                                pts,
+                                time_base: self.pkt_timebase,
+                                width: frame.width(),
+                                height: frame.height(),
+                                display_width,
+                                display_height,
+                                format: match gpu_texture.format {
+                                    GpuPixelFormat::Nv12 => PixelFormat::Nv12,
+                                    GpuPixelFormat::P010 => PixelFormat::P010,
+                                },
+                                color_space,
+                                color_primaries,
+                                color_range,
+                                color_transfer,
+                                planes: vec![],
+                                gpu_texture: Some(gpu_texture),
+                            }));
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                "hwaccel v2 import_gpu_frame 失败（{e}），回退到 v1 回传路径"
+                            );
+                            self.v2_disabled = true;
+                            self.notice = Some(DecoderNotice {
+                                code: "hwaccel_v2_import_failed",
+                                message: format!("v2 零拷贝导入失败，回退 v1 回传: {e}"),
+                            });
+                        }
+                    }
+                }
                 if from_hw {
                     read_back_frame(self.hw.as_ref(), &frame, &mut self.cpu_frame)?;
                 }
@@ -802,12 +958,85 @@ impl FfmpegVideoDecoder {
                     color_range,
                     color_transfer,
                     planes,
+                    gpu_texture: None,
                 }))
             }
             Err(e) if is_eagain(&e) => Ok(None),
             Err(e) => Err(DylError::Decode(format!("receive_frame: {e}"))),
         }
     }
+}
+
+/// v2 路径：从 D3D12VA 解码的 `AVFrame` 构造 `GpuTextureHandle`
+///
+/// 调用方需确保 `frame` 是 D3D12VA 硬解输出（`is_hw_pixel(frame.format())` 为 true），
+/// 且 `sw_format` 来自帧池的 `pool_sw_format`。
+#[cfg(target_os = "windows")]
+fn import_gpu_frame(
+    frame: &ffmpeg_next::frame::Video,
+    sw_format: ffmpeg_next::format::Pixel,
+) -> Result<GpuTextureHandle> {
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Direct3D12::{ID3D12Fence, ID3D12Resource};
+
+    let (texture_ptr, _subresource_index, fence_ptr, fence_value) =
+        hwaccel::extract_d3d12va_frame(frame)
+            .ok_or_else(|| DylError::Decode("hwaccel v2: AVD3D12VAFrame 不可用".into()))?;
+
+    let resource = unsafe { ID3D12Resource::from_raw(texture_ptr) };
+    let owned_resource = resource.clone();
+    std::mem::forget(resource);
+
+    let fence = unsafe { ID3D12Fence::from_raw(fence_ptr) };
+    let owned_fence = fence.clone();
+    std::mem::forget(fence);
+
+    let frame_buf = unsafe {
+        let buf_ref = (*frame.as_ptr()).buf[0];
+        if buf_ref.is_null() {
+            return Err(DylError::Decode("hwaccel v2: AVFrame.buf[0] 为空".into()));
+        }
+        let new_ref = ffmpeg_next::ffi::av_buffer_ref(buf_ref);
+        if new_ref.is_null() {
+            return Err(DylError::Decode(
+                "hwaccel v2: av_buffer_ref(buf[0]) 失败".into(),
+            ));
+        }
+        hwaccel::FrameBufGuard::from_raw(new_ref)
+    };
+
+    let format = match sw_format {
+        ffmpeg_next::format::Pixel::NV12 => GpuPixelFormat::Nv12,
+        ffmpeg_next::format::Pixel::P010LE => GpuPixelFormat::P010,
+        _ => {
+            return Err(DylError::Decode(format!(
+                "hwaccel v2: 不支持的 sw_format: {}",
+                hwaccel::pixel_name(sw_format)
+            )))
+        }
+    };
+
+    Ok(GpuTextureHandle {
+        width: frame.width(),
+        height: frame.height(),
+        format,
+        resource: GpuTextureResource::D3D12Resource {
+            resource: owned_resource,
+            fence: owned_fence,
+            fence_value,
+            frame_buf,
+        },
+    })
+}
+
+#[cfg(not(target_os = "windows"))]
+fn import_gpu_frame(
+    _frame: &ffmpeg_next::frame::Video,
+    _sw_format: ffmpeg_next::format::Pixel,
+) -> Result<GpuTextureHandle> {
+    Err(DylError::NotSupported(
+        "hwaccel v2 only available on Windows".into(),
+    ))
 }
 
 /// FFmpeg 音频解码器
@@ -1914,8 +2143,8 @@ mod tests {
 
         let parameters = mpeg4_parameters();
         let ctx = ffmpeg_next::codec::Context::from_parameters(parameters.clone()).expect("ctx");
-        let mut decoder =
-            FfmpegVideoDecoder::with_policy(ctx, Policy::SoftwareOnly).expect("software decoder");
+        let mut decoder = FfmpegVideoDecoder::with_policy(ctx, Policy::SoftwareOnly, None)
+            .expect("software decoder");
         // 喂满帧线程流水线，此后一包进一帧出
         let next = feed_until_frame(&mut decoder, &packets, 0);
 
@@ -1963,8 +2192,8 @@ mod tests {
         );
 
         let ctx = ffmpeg_next::codec::Context::from_parameters(mpeg4_parameters()).expect("ctx");
-        let mut decoder =
-            FfmpegVideoDecoder::with_policy(ctx, Policy::SoftwareOnly).expect("software decoder");
+        let mut decoder = FfmpegVideoDecoder::with_policy(ctx, Policy::SoftwareOnly, None)
+            .expect("software decoder");
         // 不挂重建参数：rebuild_software 必然失败
         decoder.await_key = true;
 

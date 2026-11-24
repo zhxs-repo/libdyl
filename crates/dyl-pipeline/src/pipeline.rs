@@ -95,6 +95,11 @@ pub struct Pipeline {
     /// 共享是因为解码线程可能在运行中回退软解（`DecoderNotice`），引擎据此
     /// 把快照 `decode.backend` 从 hardware 改成 software
     decode_device: Arc<Mutex<Option<String>>>,
+    /// v2 GPU 纹理导入失败标志 — 渲染线程设置，解码线程检查。
+    /// 一旦 `texture_from_raw` 失败就置位，解码线程检测后清除 `hw_v2` 回退 v1。
+    pub(crate) gpu_texture_disabled: Arc<AtomicBool>,
+    /// v2 零拷贝路径当前是否生效 — 快照 `decode.backend` 用
+    decode_is_zero_copy: Arc<AtomicBool>,
     thread_handles: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
 }
 
@@ -126,6 +131,8 @@ impl Pipeline {
             event_tx,
             session,
             decode_device: Arc::new(Mutex::new(None)),
+            gpu_texture_disabled: Arc::new(AtomicBool::new(false)),
+            decode_is_zero_copy: Arc::new(AtomicBool::new(false)),
             thread_handles: Arc::new(Mutex::new(Vec::new())),
         }
     }
@@ -150,6 +157,24 @@ impl Pipeline {
     /// 解码后端变化（运行中回退软解）时更新
     pub fn set_decode_device(&self, device: Option<String>) {
         *self.decode_device.lock() = device;
+    }
+
+    /// v2 零拷贝路径是否当前生效
+    pub fn decode_is_zero_copy(&self) -> bool {
+        self.decode_is_zero_copy.load(Ordering::Acquire)
+    }
+
+    /// v2 GPU 纹理导入失败标志的共享句柄。
+    ///
+    /// 引擎在 `attach_surface` 时把它传给新 `ExternalRenderer`，使 reattach 后
+    /// 新渲染线程仍能把导入失败通知解码线程。
+    pub fn gpu_texture_disabled_flag(&self) -> Arc<AtomicBool> {
+        self.gpu_texture_disabled.clone()
+    }
+
+    /// 设置 v2 零拷贝标志
+    pub(crate) fn set_decode_is_zero_copy(&self, value: bool) {
+        self.decode_is_zero_copy.store(value, Ordering::Release);
     }
 
     /// 向引擎报告内部事件
@@ -264,6 +289,7 @@ impl Pipeline {
         audio_info: Option<AudioInfo>,
         subtitle_engine: Option<Arc<Mutex<SubtitleEngine>>>,
         decode_policy: dyl_ffmpeg::hwaccel::Policy,
+        gpu_device: Option<dyl_ffmpeg::GpuDeviceHandle>,
     ) -> dyl_core::Result<()> {
         tracing::info!(
             "Pipeline::start: url={}, duration={:.2}s",
@@ -345,8 +371,13 @@ impl Pipeline {
             session: self.session,
             // 解码线程在运行中回退软解时要改这里，引擎 publish 时读到新后端
             decode_device: self.decode_device.clone(),
+            gpu_texture_disabled: self.gpu_texture_disabled.clone(),
+            decode_is_zero_copy: self.decode_is_zero_copy.clone(),
             thread_handles: self.thread_handles.clone(),
         });
+
+        // 将 GPU 纹理导入失败标志传递给渲染线程（通过 OutputSlot → ExternalRenderer）
+        output.set_gpu_texture_disabled_flag(self.gpu_texture_disabled.clone());
 
         // 1. Demux 线程
         let p = pipeline.clone();
@@ -364,11 +395,25 @@ impl Pipeline {
 
         // 2. Video decode 线程
         if has_video {
+            let hw_v2 = if matches!(decode_policy, dyl_ffmpeg::hwaccel::Policy::ZeroCopy) {
+                gpu_device.and_then(|dev| {
+                    dyl_ffmpeg::HwDeviceV2::from_gpu_device(dev)
+                        .map(Some)
+                        .map_err(|e| {
+                            tracing::warn!("HwDeviceV2 创建失败，回退 v1: {e}");
+                        })
+                        .ok()
+                        .flatten()
+                })
+            } else {
+                None
+            };
             let decoder = if let Some(ctx) = video_codec_ctx {
-                FfmpegVideoDecoder::with_policy(ctx, decode_policy)?
+                FfmpegVideoDecoder::with_policy(ctx, decode_policy, hw_v2)?
             } else {
                 FfmpegVideoDecoder::new()
             };
+            self.set_decode_is_zero_copy(decoder.is_zero_copy());
             self.set_decode_device(decoder.hardware_device());
             let video_decoder: Box<dyn VideoDecoder> = Box::new(decoder);
             let p = pipeline.clone();

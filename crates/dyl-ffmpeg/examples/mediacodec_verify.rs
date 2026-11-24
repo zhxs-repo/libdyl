@@ -15,6 +15,7 @@ use std::os::raw::c_char;
 
 use ffmpeg_next::ffi;
 
+#[allow(dead_code)]
 fn cstr(ptr: *const c_char) -> String {
     if ptr.is_null() {
         return "(null)".into();

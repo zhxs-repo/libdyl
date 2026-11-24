@@ -38,7 +38,7 @@ fn anamorphic_stream_and_frame_report_display_dimensions() {
     let video_idx = info.video_stream_index.expect("video stream");
     let ctx = demuxer.take_video_codec_context().expect("video context");
     let mut decoder =
-        FfmpegVideoDecoder::with_policy(ctx, Policy::SoftwareOnly).expect("video decoder");
+        FfmpegVideoDecoder::with_policy(ctx, Policy::SoftwareOnly, None).expect("video decoder");
 
     let mut decoded = None;
     while decoded.is_none() {

@@ -169,6 +169,20 @@ fn build(shared: &Arc<EngineShared>, job: &LoadJob) -> Result<LoadReady, EngineE
         sample_rate: info.sample_rate,
     });
 
+    let gpu_device = shared.gpu_device.lock().clone();
+
+    // ZeroCopy 需要 attach_surface 提供的 GPU 设备句柄；若 load 早于 attach，
+    // gpu_device 为 None，v2 无法激活。此时告警并回退到 Auto（v1 硬解）。
+    let effective_decode_mode = if job.decode_mode == DecodeMode::ZeroCopy && gpu_device.is_none() {
+        tracing::warn!(
+            "zero_copy 模式需要先 attach_surface 提供 GPU 设备句柄； \
+             当前未 attach，回退到 auto 模式"
+        );
+        DecodeMode::Auto
+    } else {
+        job.decode_mode
+    };
+
     pipeline.start(
         &job.source,
         Box::new(demuxer) as Box<dyn Demuxer>,
@@ -177,8 +191,12 @@ fn build(shared: &Arc<EngineShared>, job: &LoadJob) -> Result<LoadReady, EngineE
         video_info,
         audio_info,
         Some(shared.overlays.subtitle.clone()),
-        decode_policy(job.decode_mode),
+        decode_policy(effective_decode_mode),
+        gpu_device,
     )?;
+
+    // 存储管线的 gpu_texture_disabled 标志，供 reattach 时传给新 renderer
+    *shared.gpu_texture_disabled.lock() = Some(pipeline.gpu_texture_disabled_flag());
 
     let chapters = build_chapters(&info);
 
@@ -246,7 +264,12 @@ fn decode_policy(mode: DecodeMode) -> dyl_ffmpeg::hwaccel::Policy {
         DecodeMode::Auto if dyl_ffmpeg::capabilities::HW_DECODE_VERIFIED => {
             dyl_ffmpeg::hwaccel::Policy::Auto
         }
-        DecodeMode::Software | DecodeMode::Auto => dyl_ffmpeg::hwaccel::Policy::SoftwareOnly,
+        DecodeMode::ZeroCopy if dyl_ffmpeg::capabilities::HW_DECODE_VERIFIED => {
+            dyl_ffmpeg::hwaccel::Policy::ZeroCopy
+        }
+        DecodeMode::Software | DecodeMode::Auto | DecodeMode::ZeroCopy => {
+            dyl_ffmpeg::hwaccel::Policy::SoftwareOnly
+        }
     }
 }
 

@@ -27,6 +27,8 @@ pub const TRACK_SWITCHING: bool = true;
 
 /// `load_file` 与 `surface_attach` 无先后要求：没有 Surface 时视频帧丢弃、音频与时钟继续
 /// （`dyl-render::NullOutput`），attach 之后再换回真实输出。
+/// **例外**：`zero_copy` 解码模式需要 `attach_surface` 先于 `load_file`，因为 v2 零拷贝
+/// 路径依赖 attach 提取的 GPU 设备句柄；若 load 早于 attach，引擎告警并回退到 `auto`。
 pub const ATTACH_BEFORE_LOAD: bool = true;
 
 /// 当前构建的能力清单。
@@ -38,7 +40,7 @@ pub const ATTACH_BEFORE_LOAD: bool = true;
 pub fn capabilities() -> Capabilities {
     Capabilities {
         schema: SCHEMA_VERSION,
-        abi: AbiVersion::V0_7_0,
+        abi: AbiVersion::V0_8_0,
         platform: std::env::consts::OS.to_string(),
         gpu_backends: dyl_render::capabilities::gpu_backends(),
         protocols: dyl_ffmpeg::capabilities::source_protocols(),
@@ -78,7 +80,7 @@ mod tests {
     fn assembled_values_come_from_the_implementing_crates() {
         let caps = capabilities();
         assert_eq!(caps.schema, SCHEMA_VERSION);
-        assert_eq!(caps.abi, AbiVersion::V0_7_0);
+        assert_eq!(caps.abi, AbiVersion::V0_8_0);
         assert_eq!(caps.platform, std::env::consts::OS);
 
         assert_eq!(caps.gpu_backends, dyl_render::capabilities::gpu_backends());

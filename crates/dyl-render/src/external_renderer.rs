@@ -15,7 +15,7 @@ use crate::compositor::{frame_size_error, FrameCompositor, FRAME_QUEUE_CAPACITY}
 use crate::overlay::OverlayArea;
 use crate::video_output::{NativeSurfaceKind, OutputStats, OutputStatsSnapshot, SurfaceHandle};
 use dyl_core::Result;
-use dyl_ffmpeg::VideoFrame;
+use dyl_ffmpeg::{GpuDeviceHandle, VideoFrame};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
@@ -34,6 +34,8 @@ enum ExtCmd {
     SetOverlays(Vec<Box<dyn crate::overlay::Overlay>>),
     /// 切换空间上采样算法（下一帧生效）
     SetUpscale(crate::upscale::UpscaleConfig),
+    /// 设置 v2 GPU 纹理导入失败的共享标志
+    SetGpuTextureDisabledFlag(Arc<AtomicBool>),
     /// 分离 Surface（Surface 被销毁）— ack 回传"原生窗口引用已释放"
     DetachSurface(AckTx),
     /// 调整 swapchain 尺寸（屏幕旋转 / 窗口缩放）
@@ -142,7 +144,7 @@ impl ExtRenderState {
         frame_ceiling: &AtomicU32,
         surface_attached: Arc<AtomicBool>,
         surface_lost: Arc<AtomicBool>,
-    ) -> std::result::Result<Self, String> {
+    ) -> std::result::Result<(Self, Option<GpuDeviceHandle>), String> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::all(),
             flags: wgpu::InstanceFlags::default(),
@@ -162,7 +164,7 @@ impl ExtRenderState {
 
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("dyl_ext_device"),
-            required_features: wgpu::Features::empty(),
+            required_features: crate::compositor::gpu_texture_features(&adapter),
             required_limits: device_limits(adapter.limits()),
             experimental_features: Default::default(),
             memory_hints: Default::default(),
@@ -172,6 +174,33 @@ impl ExtRenderState {
 
         // 必须在任何渲染调用之前装，否则首个未捕获错误会直接 abort 掉进程
         crate::wgpu_instance::install_nonfatal_error_handler(&device);
+
+        // v2 零拷贝路径：从 wgpu Dx12 后端提取 ID3D12Device，供 FFmpeg D3D12VA 共享。
+        // 集显（Intel）不启用 v2——高负载可能触发 DPC_WATCHDOG_VIOLATION 蓝屏。
+        #[cfg(target_os = "windows")]
+        let gpu_device = {
+            let adapter_info = adapter.get_info();
+            if adapter_info.device_type != wgpu::DeviceType::DiscreteGpu {
+                tracing::info!(
+                    "v2 零拷贝路径跳过：非独显 ({}) 不启用 D3D12VA",
+                    adapter_info.name
+                );
+                None
+            } else {
+                unsafe { device.as_hal::<wgpu_hal::dx12::Api>() }
+                    .map(|hal_device| GpuDeviceHandle::new(hal_device.raw_device().clone()))
+                    .or_else(|| {
+                        tracing::info!(
+                            "v2 零拷贝路径跳过：adapter 非 Dx12 后端 ({})，\
+                             如需 v2 请确保 Windows 上无 Vulkan 运行时或使用 DX12",
+                            adapter_info.name
+                        );
+                        None
+                    })
+            }
+        };
+        #[cfg(not(target_os = "windows"))]
+        let gpu_device: Option<GpuDeviceHandle> = None;
 
         let caps = surface.get_capabilities(&adapter);
         let max_dimension = device.limits().max_texture_dimension_2d;
@@ -195,18 +224,21 @@ impl ExtRenderState {
             max_dimension
         );
 
-        Ok(Self {
-            device,
-            queue,
-            surface: Some(surface),
-            surface_config: Some(surface_config),
-            compositor,
-            frame_period: EXT_FALLBACK_FRAME_PERIOD,
-            vsync_locked,
-            scale_factor: handle.scale_factor,
-            surface_attached,
-            surface_lost,
-        })
+        Ok((
+            Self {
+                device,
+                queue,
+                surface: Some(surface),
+                surface_config: Some(surface_config),
+                compositor,
+                frame_period: EXT_FALLBACK_FRAME_PERIOD,
+                vsync_locked,
+                scale_factor: handle.scale_factor,
+                surface_attached,
+                surface_lost,
+            },
+            gpu_device,
+        ))
     }
 
     fn make_surface_config(
@@ -399,7 +431,7 @@ impl ExtRenderState {
 fn ext_render_loop(
     frame_rx: mpsc::Receiver<Arc<VideoFrame>>,
     ctrl_rx: mpsc::Receiver<ExtCmd>,
-    ready_tx: mpsc::Sender<std::result::Result<(), String>>,
+    ready_tx: mpsc::Sender<std::result::Result<Option<GpuDeviceHandle>, String>>,
     initial_handle: SurfaceHandle,
     stats: Arc<OutputStats>,
     overlay_clock: Arc<OverlayClock>,
@@ -407,7 +439,6 @@ fn ext_render_loop(
     surface_lost: Arc<AtomicBool>,
     frame_ceiling: Arc<AtomicU32>,
 ) {
-    // 创建初始渲染状态
     let mut state = match ExtRenderState::new(
         &initial_handle,
         stats,
@@ -416,8 +447,8 @@ fn ext_render_loop(
         Arc::clone(&surface_attached),
         Arc::clone(&surface_lost),
     ) {
-        Ok(s) => {
-            let _ = ready_tx.send(Ok(()));
+        Ok((s, gpu_device)) => {
+            let _ = ready_tx.send(Ok(gpu_device));
             s
         }
         Err(e) => {
@@ -453,6 +484,10 @@ fn ext_render_loop(
                     if state.compositor.has_frame() && state.surface.is_some() {
                         state.render_tick();
                     }
+                }
+                Ok(ExtCmd::SetGpuTextureDisabledFlag(flag)) => {
+                    state.compositor.set_gpu_texture_disabled_flag(flag);
+                    tracing::info!("ExternalRenderer: GPU texture disabled flag set");
                 }
                 Ok(ExtCmd::DetachSurface(ack)) => {
                     tracing::info!("ExternalRenderer: detaching surface");
@@ -584,6 +619,9 @@ pub struct ExternalRenderer {
     /// 设备纹理边长上限，由渲染线程在创建 device 后写入（0 = 还没有设备）。
     /// 提交线程据此在入队前拒绝放不下的帧，让 ADR-14 的超限成为 `render` 错误
     frame_ceiling: Arc<AtomicU32>,
+    /// v2 零拷贝路径：从 wgpu Dx12 后端提取的 GPU 设备句柄，
+    /// 供 engine 传给 FFmpeg D3D12VA 创建共享设备上下文
+    gpu_device: Option<GpuDeviceHandle>,
     initialized: bool,
 }
 
@@ -602,6 +640,7 @@ impl ExternalRenderer {
             stats: Arc::new(OutputStats::new()),
             overlay_clock: Arc::new(OverlayClock::new()),
             frame_ceiling: Arc::new(AtomicU32::new(0)),
+            gpu_device: None,
             initialized: false,
         }
     }
@@ -647,10 +686,11 @@ impl ExternalRenderer {
             .map_err(|e| dyl_core::DylError::Internal(format!("spawn ext render thread: {e}")))?;
 
         match ready_rx.recv() {
-            Ok(Ok(())) => {
+            Ok(Ok(gpu_device)) => {
                 self.frame_tx = Some(frame_tx);
                 self.ctrl_tx = Some(ctrl_tx);
                 self.render_thread = Some(thread);
+                self.gpu_device = gpu_device;
                 self.initialized = true;
                 tracing::info!("ExternalRenderer ready: {}x{}", self.width, self.height);
                 Ok(())
@@ -660,6 +700,15 @@ impl ExternalRenderer {
                 "ext render thread failed to start".into(),
             )),
         }
+    }
+
+    /// v2 零拷贝路径：返回从 wgpu Dx12 后端提取的 GPU 设备句柄。
+    ///
+    /// 仅在 Windows Dx12 后端上返回 `Some`；其他平台返回 `None`。
+    /// engine 在 `attach_surface()` 中调用此方法，将句柄存入 `EngineShared`，
+    /// 供后续 `Pipeline::start()` 创建 `HwDeviceV2` 传给 FFmpeg D3D12VA。
+    pub fn gpu_device_handle(&self) -> Option<GpuDeviceHandle> {
+        self.gpu_device.clone()
     }
 }
 
@@ -771,6 +820,14 @@ impl VideoOutput for ExternalRenderer {
             }
         } else {
             tracing::warn!("VideoOutput::set_upscale: not initialized, setting dropped");
+        }
+    }
+
+    fn set_gpu_texture_disabled_flag(&mut self, flag: Arc<AtomicBool>) {
+        if let Some(tx) = &self.ctrl_tx {
+            if let Err(e) = tx.send(ExtCmd::SetGpuTextureDisabledFlag(flag)) {
+                tracing::error!("VideoOutput::set_gpu_texture_disabled_flag FAILED: {}", e);
+            }
         }
     }
 
@@ -949,6 +1006,7 @@ mod tests {
             color_range: dyl_ffmpeg::ColorRange::Unspecified,
             color_transfer: dyl_ffmpeg::ColorTransfer::Sdr,
             planes: vec![],
+            gpu_texture: None,
             pts: Some(0),
             time_base: dyl_ffmpeg::time_base(1, 90000),
         };

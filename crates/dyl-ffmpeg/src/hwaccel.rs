@@ -62,35 +62,30 @@ fn enumerate_adapters_dxgi() -> Vec<AdapterInfo> {
 
     let mut result = Vec::new();
     let mut index = 0u32;
-    loop {
-        match unsafe { factory.EnumAdapters1(index) } {
-            Ok(adapter) => {
-                if let Ok(desc) = unsafe { adapter.GetDesc1() } {
-                    let vendor_id = desc.VendorId;
-                    let is_discrete = vendor_id != 0x8086;
-                    let description = String::from_utf16_lossy(&desc.Description)
-                        .trim_end_matches('\0')
-                        .to_string();
-                    tracing::info!(
-                        "hwaccel: DXGI adapter {} = {} ({:04x}:{:04x}) {}",
-                        index,
-                        description,
-                        vendor_id,
-                        desc.DeviceId,
-                        if is_discrete { "独显" } else { "集显" }
-                    );
-                    result.push(AdapterInfo {
-                        index,
-                        vendor_id,
-                        device_id: desc.DeviceId,
-                        description,
-                        is_discrete,
-                    });
-                }
-                index += 1;
-            }
-            Err(_) => break,
+    while let Ok(adapter) = unsafe { factory.EnumAdapters1(index) } {
+        if let Ok(desc) = unsafe { adapter.GetDesc1() } {
+            let vendor_id = desc.VendorId;
+            let is_discrete = vendor_id != 0x8086;
+            let description = String::from_utf16_lossy(&desc.Description)
+                .trim_end_matches('\0')
+                .to_string();
+            tracing::info!(
+                "hwaccel: DXGI adapter {} = {} ({:04x}:{:04x}) {}",
+                index,
+                description,
+                vendor_id,
+                desc.DeviceId,
+                if is_discrete { "独显" } else { "集显" }
+            );
+            result.push(AdapterInfo {
+                index,
+                vendor_id,
+                device_id: desc.DeviceId,
+                description,
+                is_discrete,
+            });
         }
+        index += 1;
     }
     result
 }
@@ -140,6 +135,10 @@ pub enum Policy {
     Auto,
     /// 只试这一个设备；建不出来仍然软解
     Device(AVHWDeviceType),
+    /// v2 零拷贝：用 wgpu 的 `ID3D12Device` 创建 D3D12VA 设备上下文，
+    /// 解码纹理直接导入 wgpu Dx12 后端，消除 GPU→CPU→GPU 回传。
+    /// 仅 Windows 独显；不可用时回退 [`Policy::Auto`]。
+    ZeroCopy,
 }
 
 impl Policy {
@@ -159,6 +158,7 @@ impl Policy {
         match value.as_str() {
             "" | "0" | "off" | "no" => Self::SoftwareOnly,
             "1" | "auto" | "on" | "yes" => Self::Auto,
+            "zero_copy" | "zerocopy" | "v2" => Self::ZeroCopy,
             other => match type_by_name(other) {
                 Some(device_type) => Self::Device(device_type),
                 None => {
@@ -293,7 +293,7 @@ impl HwPlan {
 pub fn select(codec: AVCodecID, policy: Policy) -> Option<HwPlan> {
     let device_types = match policy {
         Policy::SoftwareOnly => return None,
-        Policy::Auto => candidate_types(),
+        Policy::Auto | Policy::ZeroCopy => candidate_types(),
         Policy::Device(device_type) => vec![device_type],
     };
     // 先查配置再开设备：为用不上的设备建一次 D3D 上下文是纯浪费
@@ -305,10 +305,10 @@ pub fn select(codec: AVCodecID, policy: Policy) -> Option<HwPlan> {
     let forced_adapter = std::env::var(HW_ADAPTER_ENV)
         .ok()
         .and_then(|s| s.trim().parse::<i32>().ok());
-    if forced_adapter.is_some() {
+    if let Some(forced) = forced_adapter {
         tracing::info!(
             "hwaccel: {HW_ADAPTER_ENV}={}，手动指定 DXGI adapter",
-            forced_adapter.unwrap()
+            forced
         );
     }
     let adapters = enumerate_adapters();
@@ -805,6 +805,319 @@ pub fn transfer(dst: &mut Video, src: &Video) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// v2：GPU 纹理零拷贝
+// ─────────────────────────────────────────────────────────────────────
+
+/// GPU 设备句柄 — 从 wgpu Dx12 后端提取的 `ID3D12Device`，
+/// 用于创建 FFmpeg D3D12VA 设备上下文实现零拷贝解码。
+///
+/// Windows 上包装 `ID3D12Device`（COM 引用计数管理）；非 Windows 上为空类型，
+/// 不可创建，`Option<GpuDeviceHandle>` 始终为 `None`。
+#[cfg(target_os = "windows")]
+pub struct GpuDeviceHandle {
+    d3d12_device: windows::Win32::Graphics::Direct3D12::ID3D12Device,
+}
+
+#[cfg(target_os = "windows")]
+impl Clone for GpuDeviceHandle {
+    fn clone(&self) -> Self {
+        Self {
+            d3d12_device: self.d3d12_device.clone(),
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+unsafe impl Send for GpuDeviceHandle {}
+
+#[cfg(target_os = "windows")]
+impl GpuDeviceHandle {
+    pub fn new(d3d12_device: windows::Win32::Graphics::Direct3D12::ID3D12Device) -> Self {
+        Self { d3d12_device }
+    }
+
+    pub fn d3d12_device(&self) -> &windows::Win32::Graphics::Direct3D12::ID3D12Device {
+        &self.d3d12_device
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+#[derive(Clone, Copy)]
+pub struct GpuDeviceHandle;
+
+/// FFmpeg `AVD3D12VADeviceContext` 的 Rust 映射 — 与 C 头文件 `hwcontext_d3d12va.h`
+/// 布局一致。`ffmpeg-sys-next` 的 bindgen 不含此头，故手动定义。
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct AVD3D12VADeviceContext {
+    device: *mut std::ffi::c_void,
+    video_device: *mut std::ffi::c_void,
+    lock: Option<extern "C" fn(*mut std::ffi::c_void)>,
+    unlock: Option<extern "C" fn(*mut std::ffi::c_void)>,
+    lock_ctx: *mut std::ffi::c_void,
+    resource_flags: u32,
+    heap_flags: u32,
+}
+
+/// FFmpeg `AVD3D12VASyncContext` — fence + event + value
+#[cfg(target_os = "windows")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AVD3D12VASyncContext {
+    fence: *mut std::ffi::c_void,
+    event: *mut std::ffi::c_void,
+    fence_value: u64,
+}
+
+/// FFmpeg `AVD3D12VAFrame` — 解码输出的 GPU 纹理描述
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct AVD3D12VAFrame {
+    texture: *mut std::ffi::c_void,
+    subresource_index: i32,
+    sync_ctx: AVD3D12VASyncContext,
+    flags: u32,
+}
+
+/// v2 硬解设备：从 wgpu 的 `ID3D12Device` 创建 D3D12VA 设备上下文
+///
+/// 与 v1 `HwDevice` 的区别：v1 让 FFmpeg 自己创建 `ID3D12Device`（独占），
+/// v2 把 wgpu 已有的 `ID3D12Device` 交给 FFmpeg（共享），使解码纹理可直接
+/// 导入 wgpu Dx12 后端，消除 GPU→CPU→GPU 回传。
+///
+/// 生命周期：`d3d12_device` 是 wgpu `Device` 的借用引用（AddRef'd clone），
+/// `buffer` 是 FFmpeg `AVBufferRef`（引用计数管理）。Drop 时两者各自 Release。
+#[cfg(target_os = "windows")]
+pub struct HwDeviceV2 {
+    d3d12_device: windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    buffer: NonNull<ffi::AVBufferRef>,
+}
+
+#[cfg(target_os = "windows")]
+unsafe impl Send for HwDeviceV2 {}
+
+#[cfg(target_os = "windows")]
+impl HwDeviceV2 {
+    /// 从 `GpuDeviceHandle` 创建 FFmpeg D3D12VA 设备上下文
+    ///
+    /// `GpuDeviceHandle` 由 `dyl-render` 从 wgpu Dx12 后端提取，
+    /// 内含 `ID3D12Device` 的 AddRef'd clone。本方法再 clone 一次存入
+    /// `HwDeviceV2`，使两者各自管理自己的 COM 引用计数。
+    pub fn from_gpu_device(gpu_device: GpuDeviceHandle) -> Result<Self> {
+        let d3d12_device = gpu_device.d3d12_device.clone();
+        let mut buffer =
+            unsafe { ffi::av_hwdevice_ctx_alloc(AVHWDeviceType::AV_HWDEVICE_TYPE_D3D12VA) };
+        if buffer.is_null() {
+            return Err(DylError::Decode(
+                "hwaccel v2: av_hwdevice_ctx_alloc(D3D12VA) 失败".into(),
+            ));
+        }
+
+        let hwctx = unsafe { (*buffer).data as *mut AVD3D12VADeviceContext };
+        if hwctx.is_null() {
+            unsafe { ffi::av_buffer_unref(&mut buffer) };
+            return Err(DylError::Decode(
+                "hwaccel v2: AVHWDeviceContext.hwctx 为空".into(),
+            ));
+        }
+
+        unsafe {
+            let device_for_ffmpeg = d3d12_device.clone();
+            (*hwctx).device = windows::core::Interface::as_raw(&device_for_ffmpeg);
+            std::mem::forget(device_for_ffmpeg);
+        }
+
+        let code = unsafe { ffi::av_hwdevice_ctx_init(buffer) };
+        if code < 0 {
+            unsafe { ffi::av_buffer_unref(&mut buffer) };
+            return Err(DylError::Decode(format!(
+                "hwaccel v2: av_hwdevice_ctx_init(D3D12VA): {}",
+                strerror(code)
+            )));
+        }
+
+        tracing::info!("hwaccel v2: D3D12VA 设备上下文从 wgpu ID3D12Device 创建成功");
+
+        Ok(Self {
+            d3d12_device,
+            buffer: NonNull::new(buffer).unwrap(),
+        })
+    }
+
+    /// 交给 `avctx->hw_device_ctx` 的一份新引用
+    pub fn reference(&self) -> Option<*mut ffi::AVBufferRef> {
+        let pointer = unsafe { ffi::av_buffer_ref(self.buffer.as_ptr()) };
+        (!pointer.is_null()).then_some(pointer)
+    }
+
+    /// 借用底层 `ID3D12Device`（用于纹理导入等）
+    pub fn d3d12_device(&self) -> &windows::Win32::Graphics::Direct3D12::ID3D12Device {
+        &self.d3d12_device
+    }
+
+    /// 设备名（快照 `decode.device` 用）
+    pub fn device_name(&self) -> String {
+        "d3d12va".to_string()
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for HwDeviceV2 {
+    fn drop(&mut self) {
+        let mut pointer = self.buffer.as_ptr();
+        unsafe { ffi::av_buffer_unref(&mut pointer) };
+    }
+}
+
+/// 持有 `AVFrame.buf[0]` 的 `AVBufferRef` 引用，防止帧池复用同一 surface
+///
+/// FFmpeg 帧池在 `av_frame_unref` 后可复用同一 `AVD3D12VAFrame`（及其 `ID3D12Resource`）。
+/// COM 引用计数保证内存不被释放，但不保证内容不被覆盖。`FrameBufGuard` 持有
+/// `buf[0]` 的额外引用，使帧池在 `FrameBufGuard` Drop 之前不会复用该 slot。
+#[cfg(target_os = "windows")]
+pub struct FrameBufGuard {
+    buffer: NonNull<ffi::AVBufferRef>,
+}
+
+#[cfg(target_os = "windows")]
+unsafe impl Send for FrameBufGuard {}
+
+#[cfg(target_os = "windows")]
+unsafe impl Sync for FrameBufGuard {}
+
+#[cfg(target_os = "windows")]
+impl FrameBufGuard {
+    /// 从 `av_buffer_ref` 返回的裸指针创建 `FrameBufGuard`
+    ///
+    /// # Safety
+    /// `ptr` 必须是 `av_buffer_ref` 返回的有效 `AVBufferRef*`，调用方转移所有权
+    pub unsafe fn from_raw(ptr: *mut ffi::AVBufferRef) -> Self {
+        Self {
+            buffer: NonNull::new(ptr).expect("FrameBufGuard::from_raw: null pointer"),
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Clone for FrameBufGuard {
+    fn clone(&self) -> Self {
+        let new_ref = unsafe { ffi::av_buffer_ref(self.buffer.as_ptr()) };
+        Self {
+            buffer: NonNull::new(new_ref).expect("FrameBufGuard::clone: av_buffer_ref failed"),
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for FrameBufGuard {
+    fn drop(&mut self) {
+        let mut pointer = self.buffer.as_ptr();
+        unsafe { ffi::av_buffer_unref(&mut pointer) };
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl std::fmt::Debug for FrameBufGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FrameBufGuard")
+            .field("buffer", &self.buffer.as_ptr())
+            .finish()
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub struct FrameBufGuard;
+
+#[cfg(not(target_os = "windows"))]
+impl Clone for FrameBufGuard {
+    fn clone(&self) -> Self {
+        Self
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+impl std::fmt::Debug for FrameBufGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FrameBufGuard").finish()
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub struct HwDeviceV2;
+
+#[cfg(not(target_os = "windows"))]
+impl HwDeviceV2 {
+    pub fn from_gpu_device(_: GpuDeviceHandle) -> Result<Self> {
+        Err(DylError::NotSupported(
+            "HwDeviceV2 only available on Windows".into(),
+        ))
+    }
+
+    pub fn reference(&self) -> Option<*mut ffi::AVBufferRef> {
+        None
+    }
+
+    pub fn device_name(&self) -> String {
+        "d3d12va".to_string()
+    }
+}
+
+/// 把 v2 方案装进解码上下文（Windows D3D12VA 专用）
+///
+/// 与 v1 [`install`] 的区别：v2 的 `HwDeviceV2` 共享 wgpu 的 `ID3D12Device`，
+/// 而不是让 FFmpeg 自己创建。`get_format` 始终装上：D3D12VA 的配置可能只有
+/// `INTERNAL` 条目，需要回调选中 `AV_PIX_FMT_D3D12`。
+///
+/// # Safety
+///
+/// `ctx` 必须指向有效的 `AVCodecContext`，且调用方须保证该上下文未被其他线程
+/// 并发访问。`device` 的 `AVBufferRef` 在函数返回后仍由调用方拥有。
+#[cfg(target_os = "windows")]
+pub unsafe fn install_v2(ctx: *mut AVCodecContext, device: &HwDeviceV2) -> Result<()> {
+    let reference = device
+        .reference()
+        .ok_or_else(|| DylError::Decode("hwaccel v2: av_buffer_ref(hw_device_ctx) 失败".into()))?;
+    unsafe {
+        (*ctx).hw_device_ctx = reference;
+        (*ctx).get_format = Some(choose_format);
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "windows"))]
+pub unsafe fn install_v2(_ctx: *mut AVCodecContext, _device: &HwDeviceV2) -> Result<()> {
+    Err(DylError::NotSupported(
+        "hwaccel v2 only available on Windows".into(),
+    ))
+}
+
+/// 从 `AVFrame` 提取 D3D12VA 帧信息（Windows D3D12VA 专用）
+///
+/// `AVFrame.data[0]` 指向 `AVD3D12VAFrame` 结构体（由 FFmpeg 帧池分配）。
+/// 返回 `(texture 原始指针, subresource_index, fence 原始指针, fence_value)`。
+/// 调用方负责在渲染前等待 fence 达到 `fence_value`。
+#[cfg(target_os = "windows")]
+pub fn extract_d3d12va_frame(
+    frame: &Video,
+) -> Option<(*mut std::ffi::c_void, i32, *mut std::ffi::c_void, u64)> {
+    unsafe {
+        let data0 = (*frame.as_ptr()).data[0];
+        if data0.is_null() {
+            return None;
+        }
+        let d3d12_frame = data0 as *const AVD3D12VAFrame;
+        let texture = (*d3d12_frame).texture;
+        let subresource_index = (*d3d12_frame).subresource_index;
+        let fence = (*d3d12_frame).sync_ctx.fence;
+        let fence_value = (*d3d12_frame).sync_ctx.fence_value;
+        if texture.is_null() {
+            return None;
+        }
+        Some((texture, subresource_index, fence, fence_value))
+    }
 }
 
 #[cfg(test)]

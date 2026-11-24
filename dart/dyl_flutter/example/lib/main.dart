@@ -143,6 +143,10 @@ class _PlayerPageState extends State<PlayerPage> {
       final device = _decodeDevice;
       return device == null ? 'hardware' : 'hardware $device';
     }
+    if (_decodeBackend == DecodeBackend.zeroCopy) {
+      final device = _decodeDevice;
+      return device == null ? 'zero-copy' : 'zero-copy $device';
+    }
     return 'software';
   }
 
@@ -1006,6 +1010,10 @@ class _PlayerPageState extends State<PlayerPage> {
               DropdownMenuItem(
                 value: DecodeMode.auto,
                 child: Text('Hardware (auto)'),
+              ),
+              DropdownMenuItem(
+                value: DecodeMode.zeroCopy,
+                child: Text('Zero-copy (D3D12VA)'),
               ),
             ],
           ),

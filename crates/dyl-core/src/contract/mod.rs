@@ -97,21 +97,25 @@ pub enum SeekMode {
 }
 
 /// 解码方式（默认 `auto`）：`software` 只用 CPU；`auto` 优先硬件、设备不可用
-/// 或平台未实测硬解时回退 CPU。未实测平台接受命令但不尝试硬件，快照
-/// `decode.backend` 如实报 `software`。
+/// 或平台未实测硬解时回退 CPU；`zero_copy` 在 Windows 独显上使用 D3D12VA +
+/// GPU 纹理零拷贝（不可用时回退 `auto`）。未实测平台接受命令但不尝试硬件，
+/// 快照 `decode.backend` 如实报 `software`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DecodeMode {
     Software,
     Auto,
+    ZeroCopy,
 }
 
-/// 当前实际生效的解码后端。`software` 时 `device` 为空。
+/// 当前实际生效的解码后端。`software` 时 `device` 为空；`zero_copy` 仅在
+/// Windows 独显上 D3D12VA + wgpu 纹理导入成功时报告。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DecodeBackend {
     Software,
     Hardware,
+    ZeroCopy,
 }
 
 /// 命令 `op` 取值。

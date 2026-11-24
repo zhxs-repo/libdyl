@@ -156,6 +156,17 @@ pub fn video_decode_loop(
 
         watch.check();
 
+        // 渲染线程发现 GPU 纹理导入失败时设置此标志：清除解码器的 v2 路径，
+        // 后续帧走 v1 回传（read_back_frame → CPU 平面 → write_texture）
+        if pipeline.gpu_texture_disabled.swap(false, Ordering::AcqRel) {
+            decoder.disable_hw_v2();
+            pipeline.set_decode_is_zero_copy(false);
+            pipeline.emit(PipelineEvent::Warning {
+                code: "zero_copy_fallback".to_string(),
+                message: "GPU texture import failed, falling back to v1 read-back".to_string(),
+            });
+        }
+
         // 节流：输出 buffer 过高时等待 render 线程消费
         if video_frame_tx.len() >= MAX_VIDEO_BUFFER_FRAMES {
             std::thread::sleep(std::time::Duration::from_millis(5));
@@ -241,6 +252,7 @@ pub fn video_decode_loop(
                 if let Some(notice) = decoder.take_notice() {
                     tracing::warn!("video decoder notice: {} ({})", notice.message, notice.code);
                     pipeline.set_decode_device(decoder.hardware_device());
+                    pipeline.set_decode_is_zero_copy(decoder.is_zero_copy());
                     pipeline.emit(PipelineEvent::Warning {
                         code: notice.code.to_string(),
                         message: notice.message,
