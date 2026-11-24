@@ -341,7 +341,19 @@ fn capabilities_fixtures_round_trip_and_respect_presentation_rules() {
             platform != "android",
             "Android 只声明 embedded=true"
         );
-        assert_eq!(caps.presentation.surface_kinds.len(), 1);
+        if platform == "linux" {
+            assert_eq!(caps.presentation.surface_kinds.len(), 2);
+            assert!(caps
+                .presentation
+                .surface_kinds
+                .contains(&SurfaceKind::X11Window));
+            assert!(caps
+                .presentation
+                .surface_kinds
+                .contains(&SurfaceKind::WaylandSurface));
+        } else {
+            assert_eq!(caps.presentation.surface_kinds.len(), 1);
+        }
         assert_eq!(
             caps.limits.max_texture_dimension_2d, 2048,
             "`max_texture_dimension_2d` 是本构建保证的下界（ADR-14），不是产品天花板"

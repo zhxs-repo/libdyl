@@ -10,7 +10,7 @@
     "attach_before_load": true,
     "embedded": true,
     "detached": true,
-    "surface_kinds": ["x11_window"]
+    "surface_kinds": ["x11_window", "wayland_surface"]
   },
   "features": {
     "video_codecs": ["h264", "h265", "av1"],
