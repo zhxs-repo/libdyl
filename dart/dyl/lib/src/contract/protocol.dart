@@ -41,13 +41,17 @@ sealed class Command {
         ),
       CommandOp.setSubtitleDelay =>
         SetSubtitleDelayCommand(_int(json['delay_ms'])),
-      CommandOp.setAudioDelay =>
-        SetAudioDelayCommand(_int(json['delay_ms'])),
+      CommandOp.setAudioDelay => SetAudioDelayCommand(_int(json['delay_ms'])),
       CommandOp.setAbLoop => SetAbLoopCommand(
           aMs: json['a_ms'] == null ? null : _int(json['a_ms']),
           bMs: json['b_ms'] == null ? null : _int(json['b_ms']),
         ),
       CommandOp.seekChapter => SeekChapterCommand(_int(json['index'])),
+      CommandOp.setSyncConfig => SetSyncConfigCommand(
+          config: json['config'] == null
+              ? null
+              : SyncConfig.fromJson(json['config'] as Map<String, dynamic>),
+        ),
       CommandOp.setUpscale =>
         SetUpscaleCommand(Upscaler.fromWire(json['upscaler'] as String)),
     };
@@ -263,7 +267,8 @@ class SetSpeedCommand extends Command {
 }
 
 class ScreenshotCommand extends Command {
-  const ScreenshotCommand({this.withSubtitle = false, this.withDanmaku = false});
+  const ScreenshotCommand(
+      {this.withSubtitle = false, this.withDanmaku = false});
 
   final bool withSubtitle;
   final bool withDanmaku;
@@ -330,6 +335,19 @@ class SeekChapterCommand extends Command {
 
   @override
   Map<String, dynamic> toJson() => {'op': op.wire, 'index': index};
+}
+
+/// 设置 AV 同步参数；`config: null` 恢复默认值。
+class SetSyncConfigCommand extends Command {
+  const SetSyncConfigCommand({this.config});
+
+  final SyncConfig? config;
+
+  @override
+  CommandOp get op => CommandOp.setSyncConfig;
+
+  @override
+  Map<String, dynamic> toJson() => {'op': op.wire, 'config': config?.toJson()};
 }
 
 /// 切换空间上采样算法。即时生效，不重开管线；默认 `off`。
@@ -506,6 +524,7 @@ class SettingsChangedEvent extends Event {
     required this.audioDelayMs,
     required this.danmakuVisible,
     required this.danmakuOpacity,
+    this.syncConfig = const SyncConfig(),
   });
 
   factory SettingsChangedEvent.fromJson(Map<String, dynamic> json) =>
@@ -519,6 +538,9 @@ class SettingsChangedEvent extends Event {
         audioDelayMs: _int(json['audio_delay_ms']),
         danmakuVisible: json['danmaku_visible'] as bool,
         danmakuOpacity: _int(json['danmaku_opacity']),
+        syncConfig: json['sync_config'] == null
+            ? const SyncConfig()
+            : SyncConfig.fromJson(json['sync_config'] as Map<String, dynamic>),
       );
 
   final int volume;
@@ -530,6 +552,7 @@ class SettingsChangedEvent extends Event {
   final int audioDelayMs;
   final bool danmakuVisible;
   final int danmakuOpacity;
+  final SyncConfig syncConfig;
 
   @override
   String get type => 'settings_changed';
@@ -545,6 +568,7 @@ class SettingsChangedEvent extends Event {
         'audio_delay_ms': audioDelayMs,
         'danmaku_visible': danmakuVisible,
         'danmaku_opacity': danmakuOpacity,
+        'sync_config': syncConfig.toJson(),
       };
 }
 
@@ -726,8 +750,7 @@ class EventEnvelope {
     this.schema = schemaVersion,
   });
 
-  factory EventEnvelope.fromJson(Map<String, dynamic> json) =>
-      EventEnvelope(
+  factory EventEnvelope.fromJson(Map<String, dynamic> json) => EventEnvelope(
         schema: _int(json['schema']),
         seq: _int(json['seq']),
         event: Event.fromJson(

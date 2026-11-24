@@ -116,6 +116,7 @@ enum CommandOp {
   setAudioDelay('set_audio_delay'),
   setAbLoop('set_ab_loop'),
   seekChapter('seek_chapter'),
+  setSyncConfig('set_sync_config'),
   setUpscale('set_upscale');
 
   const CommandOp(this.wire);
@@ -198,6 +199,44 @@ class Chapter {
         'title': title,
         'start_ms': startMs,
         'end_ms': endMs,
+      };
+}
+
+/// AV 同步参数。所有字段都有默认值；`set_sync_config` 的 `config: null`
+/// 表示恢复默认值。
+class SyncConfig {
+  const SyncConfig({
+    this.maxSyncThreshold = 0.1,
+    this.maxConsecutiveDrops = 5,
+    this.maxDriftSecs = 2.0,
+    this.gateMaxAgeMs = 500,
+    this.gateRegressionTolerance = 0.05,
+    this.gateFloorSlack = 1.0,
+  });
+
+  factory SyncConfig.fromJson(Map<String, dynamic> json) => SyncConfig(
+        maxSyncThreshold: _double(json['max_sync_threshold']),
+        maxConsecutiveDrops: _int(json['max_consecutive_drops']),
+        maxDriftSecs: _double(json['max_drift_secs']),
+        gateMaxAgeMs: _int(json['gate_max_age_ms']),
+        gateRegressionTolerance: _double(json['gate_regression_tolerance']),
+        gateFloorSlack: _double(json['gate_floor_slack']),
+      );
+
+  final double maxSyncThreshold;
+  final int maxConsecutiveDrops;
+  final double maxDriftSecs;
+  final int gateMaxAgeMs;
+  final double gateRegressionTolerance;
+  final double gateFloorSlack;
+
+  Map<String, dynamic> toJson() => {
+        'max_sync_threshold': maxSyncThreshold,
+        'max_consecutive_drops': maxConsecutiveDrops,
+        'max_drift_secs': maxDriftSecs,
+        'gate_max_age_ms': gateMaxAgeMs,
+        'gate_regression_tolerance': gateRegressionTolerance,
+        'gate_floor_slack': gateFloorSlack,
       };
 }
 
@@ -492,6 +531,7 @@ class Snapshot {
     required this.danmaku,
     required this.abLoop,
     required this.chapters,
+    this.syncConfig = const SyncConfig(),
     required this.surface,
     required this.stats,
     required this.lastError,
@@ -528,6 +568,9 @@ class Snapshot {
             .cast<Map<String, dynamic>>()
             .map(Chapter.fromJson)
             .toList(),
+        syncConfig: json['sync_config'] == null
+            ? const SyncConfig()
+            : SyncConfig.fromJson(json['sync_config'] as Map<String, dynamic>),
         surface: SurfaceSnapshot.fromJson(
           json['surface'] as Map<String, dynamic>,
         ),
@@ -557,6 +600,7 @@ class Snapshot {
   final DanmakuSnapshot danmaku;
   final AbLoop? abLoop;
   final List<Chapter> chapters;
+  final SyncConfig syncConfig;
   final SurfaceSnapshot surface;
   final StatsSnapshot stats;
   final ErrorInfo? lastError;
@@ -578,6 +622,7 @@ class Snapshot {
         'danmaku': danmaku.toJson(),
         'ab_loop': abLoop?.toJson(),
         'chapters': chapters.map((chapter) => chapter.toJson()).toList(),
+        'sync_config': syncConfig.toJson(),
         'surface': surface.toJson(),
         'stats': stats.toJson(),
         'last_error': lastError?.toJson(),
@@ -709,8 +754,7 @@ class StatsSnapshot {
     required this.droppedFrames,
   });
 
-  factory StatsSnapshot.fromJson(Map<String, dynamic> json) =>
-      StatsSnapshot(
+  factory StatsSnapshot.fromJson(Map<String, dynamic> json) => StatsSnapshot(
         renderedFrames: _int(json['rendered_frames']),
         droppedFrames: _int(json['dropped_frames']),
       );

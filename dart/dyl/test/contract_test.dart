@@ -89,6 +89,27 @@ void main() {
       expect(keyframeSeek.command.op, CommandOp.seek);
       expect(keyframeSeek.toJson()['mode'], 'keyframe');
     });
+
+    test('sync config command round-trips typed payload and reset', () {
+      final raw =
+          _loadJson('commands/set_sync_config.json') as Map<String, dynamic>;
+      final envelope = CommandEnvelope.fromJson(raw);
+      expect(envelope.toJson(), equals(raw));
+      final command = envelope.command as SetSyncConfigCommand;
+      expect(command.config!.maxSyncThreshold, 0.2);
+      expect(command.config!.maxConsecutiveDrops, 10);
+
+      const reset = CommandEnvelope(
+        requestId: 121,
+        command: SetSyncConfigCommand(),
+      );
+      expect(reset.toJson(), {
+        'schema': 1,
+        'request_id': 121,
+        'op': 'set_sync_config',
+        'config': null,
+      });
+    });
   });
 
   group('events', () {
@@ -99,8 +120,7 @@ void main() {
       for (final file in files) {
         final raw = _loadJson('events/$file') as List<dynamic>;
         final events = raw
-            .map((item) =>
-                EventEnvelope.fromJson(item as Map<String, dynamic>))
+            .map((item) => EventEnvelope.fromJson(item as Map<String, dynamic>))
             .toList();
         expect(events, isNotEmpty, reason: file);
         expect(events.first.seq, 1, reason: file);
@@ -275,6 +295,17 @@ void main() {
       expect(idle.decode.mode, DecodeMode.auto);
       expect(idle.decode.backend, DecodeBackend.software);
       expect(idle.decode.device, isNull);
+      expect(idle.syncConfig.maxSyncThreshold, 0.1);
+      expect(idle.syncConfig.maxConsecutiveDrops, 5);
+    });
+
+    test('missing sync_config falls back to defaults', () {
+      final raw = _loadJson('snapshot/idle.json') as Map<String, dynamic>;
+      raw.remove('sync_config');
+      final snapshot = Snapshot.fromJson(raw);
+      expect(snapshot.syncConfig.maxSyncThreshold, 0.1);
+      expect(snapshot.syncConfig.maxDriftSecs, 2.0);
+      expect(snapshot.syncConfig.gateMaxAgeMs, 500);
     });
 
     test('playing is mid-file with an attached surface', () {
@@ -349,7 +380,13 @@ void main() {
         expect(caps.presentation.attachBeforeLoad, isTrue);
         expect(caps.presentation.embedded, isTrue);
         expect(caps.presentation.detached, platform != 'android');
-        expect(caps.presentation.surfaceKinds, hasLength(1));
+        if (platform == 'linux') {
+          expect(caps.presentation.surfaceKinds, hasLength(2));
+          expect(caps.presentation.surfaceKinds,
+              containsAll([SurfaceKind.x11Window, SurfaceKind.waylandSurface]));
+        } else {
+          expect(caps.presentation.surfaceKinds, hasLength(1));
+        }
         expect(caps.features.overlayInCore, isTrue);
         expect(caps.features.embeddedAssStyling, isTrue);
         expect(caps.features.trackSwitching, isTrue,
@@ -370,8 +407,8 @@ void main() {
     test('ABI version packs as major<<16|minor<<8|patch', () {
       expect(AbiVersion.current.packed, 8 << 8);
       expect(AbiVersion.current.isCompatible, isTrue);
-      expect(const AbiVersion(major: 6, minor: 0, patch: 0).isCompatible,
-          isFalse);
+      expect(
+          const AbiVersion(major: 6, minor: 0, patch: 0).isCompatible, isFalse);
     });
   });
 
@@ -468,8 +505,7 @@ void main() {
 
     test('stop is idempotent in idle/stopped and stops everywhere else', () {
       for (final state in PlayerState.values) {
-        final same =
-            state == PlayerState.idle || state == PlayerState.stopped;
+        final same = state == PlayerState.idle || state == PlayerState.stopped;
         _expectCell(
           matrix,
           CommandOp.stop,
