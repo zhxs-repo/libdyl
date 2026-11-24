@@ -63,6 +63,23 @@ impl DylTools {
             .map_err(|e| map_session_error("events", e))
     }
 
+    pub fn tool_wait_event(
+        &self,
+        session_id: String,
+        timeout_ms: Option<u64>,
+        event_type: Option<String>,
+        request_id: Option<u64>,
+    ) -> McpResult<Value> {
+        self.sessions
+            .wait_events(
+                &session_id,
+                timeout_ms.unwrap_or(2000),
+                event_type.as_deref(),
+                request_id,
+            )
+            .map_err(|e| map_session_error("wait_event", e))
+    }
+
     pub fn tool_trace(&self, session_id: String, level: Option<String>) -> McpResult<Value> {
         let level = level.unwrap_or_else(|| "warn".to_string());
         self.sessions
@@ -89,7 +106,7 @@ pub fn tool_schemas() -> Vec<Value> {
     vec![
         json_tool_schema(
             "dyl_create_session",
-            "创建调试会话并加载媒体文件。加载是异步的——返回 state=Loading 时须通过 dyl_events 或 dyl_snapshot 确认加载结果",
+            "创建调试会话并异步加载媒体文件；返回 load_request_id，请用 dyl_wait_event 等待对应 command_completed",
             serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -134,11 +151,25 @@ pub fn tool_schemas() -> Vec<Value> {
         ),
         json_tool_schema(
             "dyl_events",
-            "收集自上次以来的事件流（drain 语义：取走后不再可用；PositionChanged 只保留最新一条；最多返回100条）",
+            "收集自上次以来的事件流（drain 语义：取走后不再可用；PositionChanged 只保留最新一条；普通事件最多100条）",
             serde_json::json!({
                 "type": "object",
                 "properties": {
                     "session_id": { "type": "string" }
+                },
+                "required": ["session_id"]
+            }),
+        ),
+        json_tool_schema(
+            "dyl_wait_event",
+            "阻塞等待事件并返回等待期间收集到的事件；drain 语义：返回的事件取走后不再可用",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "timeout_ms": { "type": "integer", "minimum": 0, "maximum": 30000, "default": 2000 },
+                    "event_type": { "type": "string", "description": "可选事件类型，如 command_completed/file_loaded/seek_completed/state_changed/error" },
+                    "request_id": { "type": "integer", "minimum": 1, "description": "可选请求 ID，与 event_type 组合精确等待" }
                 },
                 "required": ["session_id"]
             }),
@@ -230,6 +261,38 @@ pub fn dispatch_tool(tools: &DylTools, name: &str, args: &Value) -> McpResult<Va
                 .ok_or_else(|| McpError::invalid_params("session_id is required", None))?
                 .to_string();
             tools.tool_events(session_id)
+        }
+        "dyl_wait_event" => {
+            let session_id = args
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| McpError::invalid_params("session_id is required", None))?
+                .to_string();
+            let timeout_ms = args
+                .get("timeout_ms")
+                .map(|v| {
+                    v.as_u64().ok_or_else(|| {
+                        McpError::invalid_params("timeout_ms must be an integer", None)
+                    })
+                })
+                .transpose()?;
+            let event_type = args
+                .get("event_type")
+                .map(|v| {
+                    v.as_str().map(|s| s.to_string()).ok_or_else(|| {
+                        McpError::invalid_params("event_type must be a string", None)
+                    })
+                })
+                .transpose()?;
+            let request_id = args
+                .get("request_id")
+                .map(|v| {
+                    v.as_u64().ok_or_else(|| {
+                        McpError::invalid_params("request_id must be an integer", None)
+                    })
+                })
+                .transpose()?;
+            tools.tool_wait_event(session_id, timeout_ms, event_type, request_id)
         }
         "dyl_trace" => {
             let session_id = args

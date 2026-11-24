@@ -75,8 +75,9 @@ pub(crate) enum LoadOutcome {
 pub(crate) fn spawn(shared: Arc<EngineShared>, job: LoadJob) {
     let fallback = (job.generation, job.request_id, job.op, job.purpose);
     let worker_shared = shared.clone();
+    let trace_id = shared.trace_id;
     let spawned = std::thread::Builder::new()
-        .name("dyl-load".into())
+        .name(format!("dyl-load-{trace_id}"))
         .spawn(move || {
             let outcome = match build(&worker_shared, &job) {
                 Ok(ready) => LoadOutcome::Ready(ready),
@@ -127,7 +128,8 @@ fn build(shared: &Arc<EngineShared>, job: &LoadJob) -> Result<LoadReady, EngineE
     // 先建 pipeline 再打开来源：demuxer 的阻塞 IO 观察它的 shutdown 标志，
     // 播放中 stop/destroy 不会被卡到 rw_timeout。加载阶段这次 open 还没有
     // 控制线程可知的 pipeline，中断位无人置位，网络连接由 rw_timeout（15s）兜底
-    let mut pipeline = Pipeline::new(shared.pipe_tx.clone(), job.session);
+    let mut pipeline =
+        Pipeline::new_with_trace_id(shared.pipe_tx.clone(), job.session, shared.trace_id);
     pipeline.pause();
 
     let mut demuxer = FfmpegDemuxer::new();

@@ -90,6 +90,8 @@ pub struct Pipeline {
     pub event_tx: Sender<PipelineEventMsg>,
     /// 本次播放会话标识：引擎据此丢弃重载后迟到的旧管线事件
     pub session: u64,
+    /// 诊断日志路由标识：`0` 表示不参与 MCP 会话隔离
+    trace_id: u64,
     /// 本次管线当前实际启用的硬件设备名；`None` = 软解
     ///
     /// 共享是因为解码线程可能在运行中回退软解（`DecoderNotice`），引擎据此
@@ -105,6 +107,14 @@ pub struct Pipeline {
 
 impl Pipeline {
     pub fn new(event_tx: Sender<PipelineEventMsg>, session: u64) -> Self {
+        Self::new_with_trace_id(event_tx, session, 0)
+    }
+
+    pub fn new_with_trace_id(
+        event_tx: Sender<PipelineEventMsg>,
+        session: u64,
+        trace_id: u64,
+    ) -> Self {
         let seek_generation = Arc::new(AtomicU64::new(0));
         let paused = Arc::new(AtomicBool::new(false));
         let avsync = Arc::new(AVSync::new());
@@ -130,6 +140,7 @@ impl Pipeline {
             speed_generation: Arc::new(AtomicU64::new(0)),
             event_tx,
             session,
+            trace_id,
             decode_device: Arc::new(Mutex::new(None)),
             gpu_texture_disabled: Arc::new(AtomicBool::new(false)),
             decode_is_zero_copy: Arc::new(AtomicBool::new(false)),
@@ -369,6 +380,7 @@ impl Pipeline {
             speed_generation: self.speed_generation.clone(),
             event_tx: self.event_tx.clone(),
             session: self.session,
+            trace_id: self.trace_id,
             // 解码线程在运行中回退软解时要改这里，引擎 publish 时读到新后端
             decode_device: self.decode_device.clone(),
             gpu_texture_disabled: self.gpu_texture_disabled.clone(),
@@ -383,7 +395,7 @@ impl Pipeline {
         let p = pipeline.clone();
         let reporter = pipeline.clone();
         let h = std::thread::Builder::new()
-            .name("dyl-demux".into())
+            .name(format!("dyl-demux-{}", self.trace_id))
             .spawn(move || {
                 Self::run_thread(|| {
                     demux_loop(p, demuxer, video_pkt_tx, audio_pkt_tx, subtitle_pkt_tx)
@@ -419,7 +431,7 @@ impl Pipeline {
             let p = pipeline.clone();
             let reporter = pipeline.clone();
             let h = std::thread::Builder::new()
-                .name("dyl-vdecode".into())
+                .name(format!("dyl-vdecode-{}", self.trace_id))
                 .spawn(move || {
                     Self::run_thread(|| {
                         video_decode_loop(p, video_decoder, video_pkt_rx, video_frame_tx)
@@ -440,7 +452,7 @@ impl Pipeline {
             let p = pipeline.clone();
             let reporter = pipeline.clone();
             let h = std::thread::Builder::new()
-                .name("dyl-adecode".into())
+                .name(format!("dyl-adecode-{}", self.trace_id))
                 .spawn(move || {
                     Self::run_thread(|| {
                         audio_decode_loop(p, audio_decoder, audio_pkt_rx, audio_frame_tx)
@@ -457,7 +469,7 @@ impl Pipeline {
             let reporter = pipeline.clone();
             let output = output.clone();
             let h = std::thread::Builder::new()
-                .name("dyl-render".into())
+                .name(format!("dyl-render-{}", self.trace_id))
                 .spawn(move || {
                     Self::run_thread(|| {
                         render_loop(p, output, video_frame_rx, duration_secs, has_video)
@@ -490,7 +502,7 @@ impl Pipeline {
             let p = pipeline.clone();
             let reporter = pipeline.clone();
             let h = std::thread::Builder::new()
-                .name("dyl-audio".into())
+                .name(format!("dyl-audio-{}", self.trace_id))
                 .spawn(move || {
                     tracing::info!("audio thread closure entered");
                     Self::run_thread(|| {
@@ -515,7 +527,7 @@ impl Pipeline {
             let p = pipeline.clone();
             let reporter = pipeline.clone();
             let h = std::thread::Builder::new()
-                .name("dyl-subtitle".into())
+                .name(format!("dyl-subtitle-{}", self.trace_id))
                 .spawn(move || {
                     Self::run_thread(|| {
                         subtitle_decode_loop(p, subtitle_pkt_rx, sub_engine, codec)

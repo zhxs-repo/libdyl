@@ -34,6 +34,8 @@ use crate::overlays::{OverlayEngines, OverlayHandles, OverlayKind};
 /// Surface 事件发布后等待控制线程确认的预算
 const SURFACE_PUBLISH_TIMEOUT: Duration = Duration::from_secs(5);
 
+static NEXT_ENGINE_ID: AtomicU64 = AtomicU64::new(1);
+
 pub(crate) enum ControlMsg {
     Command {
         request_id: u64,
@@ -66,6 +68,7 @@ pub(crate) struct OverlayOutcome {
 }
 
 pub(crate) struct EngineShared {
+    pub(crate) trace_id: u64,
     pub(crate) control_tx: Sender<ControlMsg>,
     pub(crate) pipe_tx: Sender<PipelineEventMsg>,
     pub(crate) output: Arc<OutputSlot>,
@@ -142,6 +145,7 @@ impl EngineShared {
             last_error: None,
         };
         Self {
+            trace_id: NEXT_ENGINE_ID.fetch_add(1, Ordering::Relaxed),
             control_tx,
             pipe_tx,
             output: OutputSlot::null(),
@@ -192,8 +196,9 @@ impl EngineShared {
     /// 在后台线程停止旧管线，控制线程不做阻塞 join
     pub(crate) fn retire_pipeline(&self, pipeline: Arc<Pipeline>) {
         let worker = pipeline.clone();
+        let trace_id = self.trace_id;
         let spawned = std::thread::Builder::new()
-            .name("dyl-retire".into())
+            .name(format!("dyl-retire-{trace_id}"))
             .spawn(move || worker.stop());
         match spawned {
             Ok(handle) => {
@@ -237,6 +242,10 @@ impl Engine {
             },
             event_rx,
         ))
+    }
+
+    pub fn trace_id(&self) -> u64 {
+        self.shared.trace_id
     }
 
     pub fn snapshot(&self) -> Arc<Snapshot> {

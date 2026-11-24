@@ -491,8 +491,9 @@ impl ControlState {
         kind: OverlayKind,
     ) {
         let shared = self.shared.clone();
+        let trace_id = shared.trace_id;
         let spawned = std::thread::Builder::new()
-            .name("dyl-overlay-load".into())
+            .name(format!("dyl-overlay-load-{trace_id}"))
             .spawn(move || {
                 let result = match kind {
                     OverlayKind::Subtitle => shared.overlays.load_subtitle(&path),
@@ -663,9 +664,10 @@ impl ControlState {
             return;
         }
         let shared = self.shared.clone();
+        let trace_id = shared.trace_id;
         #[allow(clippy::result_large_err)]
         let result = std::thread::Builder::new()
-            .name("dyl-screenshot".into())
+            .name(format!("dyl-screenshot-{trace_id}"))
             .spawn(move || {
                 let result = shared
                     .output
@@ -1592,7 +1594,8 @@ pub(crate) fn spawn_control(
     pipe_rx: Receiver<PipelineEventMsg>,
     event_tx: crossbeam_channel::Sender<dyl_core::contract::EventEnvelope>,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
+    let trace_id = shared.trace_id;
     std::thread::Builder::new()
-        .name("dyl-engine".into())
+        .name(format!("dyl-engine-{trace_id}"))
         .spawn(move || ControlState::new(shared, event_tx).run(cmd_rx, pipe_rx))
 }

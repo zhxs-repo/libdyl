@@ -71,17 +71,23 @@ impl ServerHandler for DylServer {
             .arguments
             .map(serde_json::Value::Object)
             .unwrap_or(serde_json::Value::Null);
-        let result =
-            tools::dispatch_tool(&tools::DylTools::new(self.sessions.clone()), &name, &args);
-        match result {
-            Ok(v) => std::future::ready(Ok(CallToolResult {
-                content: vec![Content::text(v.to_string())],
-                is_error: Some(false),
-            })),
-            Err(e) => std::future::ready(Ok(CallToolResult {
-                content: vec![Content::text(format!("{e}"))],
-                is_error: Some(true),
-            })),
+        let sessions = self.sessions.clone();
+        async move {
+            let result = tokio::task::spawn_blocking(move || {
+                tools::dispatch_tool(&tools::DylTools::new(sessions), &name, &args)
+            })
+            .await
+            .map_err(|e| McpError::internal_error(format!("tool worker: {e}"), None))?;
+            match result {
+                Ok(v) => Ok(CallToolResult {
+                    content: vec![Content::text(v.to_string())],
+                    is_error: Some(false),
+                }),
+                Err(e) => Ok(CallToolResult {
+                    content: vec![Content::text(format!("{e}"))],
+                    is_error: Some(true),
+                }),
+            }
         }
     }
 }

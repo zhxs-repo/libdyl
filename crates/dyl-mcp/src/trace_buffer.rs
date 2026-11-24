@@ -3,6 +3,7 @@
 //! 复用 bench_matrix.rs 的 WarnLog Layer 模式，但泛化为可查询的结构化缓冲区。
 //! 每个 Session 持有自己的 TraceBuffer，通过 install() 注册为全局 tracing Layer。
 
+use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use parking_lot::Mutex;
@@ -72,29 +73,30 @@ impl TraceBuffer {
 
 /// 全局 tracing Layer 路由：将事件分发到当前活跃的 TraceBuffer
 pub struct TraceRouter {
-    buffers: Mutex<Vec<Arc<TraceBuffer>>>,
+    buffers: Mutex<HashMap<u64, Arc<TraceBuffer>>>,
 }
 
 static ROUTER: OnceLock<TraceRouter> = OnceLock::new();
 
 pub fn router() -> &'static TraceRouter {
     ROUTER.get_or_init(|| TraceRouter {
-        buffers: Mutex::new(Vec::new()),
+        buffers: Mutex::new(HashMap::new()),
     })
 }
 
 /// 注册一个 TraceBuffer 到全局路由
-pub fn install(buffer: Arc<TraceBuffer>) {
-    router().buffers.lock().push(buffer);
+pub fn install(buffer: Arc<TraceBuffer>, trace_id: u64) {
+    router().buffers.lock().insert(trace_id, buffer);
 }
 
 /// 从全局路由注销一个 TraceBuffer
-pub fn uninstall(buffer: &Arc<TraceBuffer>) {
-    let ptr = Arc::as_ptr(buffer) as usize;
-    router()
-        .buffers
-        .lock()
-        .retain(|b| Arc::as_ptr(b) as usize != ptr);
+pub fn uninstall(trace_id: u64) {
+    router().buffers.lock().remove(&trace_id);
+}
+
+fn trace_id_from_thread(name: &str) -> Option<u64> {
+    let suffix = name.strip_prefix("dyl-")?.rsplit('-').next()?;
+    suffix.parse().ok()
 }
 
 impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for &'static TraceRouter {
@@ -109,6 +111,14 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for TraceRouter {
         event: &tracing::Event<'_>,
         _ctx: tracing_subscriber::layer::Context<'_, S>,
     ) {
+        let Some(trace_id) = std::thread::current().name().and_then(trace_id_from_thread) else {
+            return;
+        };
+        let buffer = self.buffers.lock().get(&trace_id).cloned();
+        let Some(buffer) = buffer else {
+            return;
+        };
+
         let level = event.metadata().level().as_str().to_ascii_lowercase();
         let target = event.metadata().target().to_string();
         let mut message = String::new();
@@ -123,10 +133,7 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for TraceRouter {
             message,
             fields,
         };
-        let buffers = self.buffers.lock();
-        for buf in buffers.iter() {
-            buf.push(entry.clone());
-        }
+        buffer.push(entry);
     }
 }
 
@@ -164,5 +171,56 @@ fn level_num(level: &str) -> u8 {
         "debug" => 3,
         "trace" => 4,
         _ => 4,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::Registry;
+
+    #[test]
+    fn routes_events_by_thread_name() {
+        let left = Arc::new(TraceBuffer::new(8));
+        let right = Arc::new(TraceBuffer::new(8));
+        install(left.clone(), 91001);
+        install(right.clone(), 91002);
+
+        let subscriber = Registry::default().with(router());
+        std::thread::Builder::new()
+            .name("dyl-test-91001".into())
+            .spawn(|| {
+                tracing::subscriber::with_default(subscriber, || tracing::info!("left-event"));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        std::thread::Builder::new()
+            .name("dyl-test-91002".into())
+            .spawn(|| {
+                let subscriber = Registry::default().with(router());
+                tracing::subscriber::with_default(subscriber, || tracing::info!("right-event"));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+
+        uninstall(91001);
+        uninstall(91002);
+        let left_entries = left.drain("info");
+        let right_entries = right.drain("info");
+        assert_eq!(left_entries.len(), 1);
+        assert_eq!(right_entries.len(), 1);
+        assert_eq!(left_entries[0]["message"], "left-event");
+        assert_eq!(right_entries[0]["message"], "right-event");
+    }
+
+    #[test]
+    fn parses_engine_thread_names() {
+        assert_eq!(trace_id_from_thread("dyl-engine-7"), Some(7));
+        assert_eq!(trace_id_from_thread("dyl-vdecode-42"), Some(42));
+        assert_eq!(trace_id_from_thread("dyl-engine"), None);
+        assert_eq!(trace_id_from_thread("other-7"), None);
     }
 }
