@@ -222,6 +222,7 @@ impl Demuxer for FfmpegDemuxer {
                     video_codec_id = Some(VideoCodecId::from(params.id()));
 
                     // Extract video params from raw AVCodecParameters
+                    let video_sar;
                     unsafe {
                         let codecpar = (*stream.as_ptr()).codecpar;
                         width = (*codecpar).width as u32;
@@ -235,6 +236,7 @@ impl Demuxer for FfmpegDemuxer {
                         } else {
                             codec_sar
                         };
+                        video_sar = (sar.num, sar.den);
                         (display_width, display_height) =
                             display_size(width, height, sar.num, sar.den);
                         let av_fmt: ffmpeg_next::ffi::AVPixelFormat =
@@ -245,8 +247,18 @@ impl Demuxer for FfmpegDemuxer {
                     fps = stream_fps(&stream);
 
                     // Create codec context for decoder initialization
-                    let ctx = ffmpeg_next::codec::Context::from_parameters(params)
+                    let mut ctx = ffmpeg_next::codec::Context::from_parameters(params)
                         .map_err(|e| DylError::Demux(format!("video context: {e}")))?;
+                    if video_sar.0 > 0 && video_sar.1 > 0 {
+                        // 容器 SAR 必须覆盖 codecpar；部分 Android 解码链路会把高度误报成 SAR。
+                        unsafe {
+                            (*ctx.as_mut_ptr()).sample_aspect_ratio =
+                                ffmpeg_next::ffi::AVRational {
+                                    num: video_sar.0,
+                                    den: video_sar.1,
+                                };
+                        }
+                    }
                     self.video_codec_context = Some(ctx);
                 }
                 Some(TrackKind::Audio) => {

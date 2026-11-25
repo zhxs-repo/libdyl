@@ -37,6 +37,12 @@ fn anamorphic_stream_and_frame_report_display_dimensions() {
 
     let video_idx = info.video_stream_index.expect("video stream");
     let ctx = demuxer.take_video_codec_context().expect("video context");
+    let context_sar = unsafe { (*ctx.as_ptr()).sample_aspect_ratio };
+    assert_eq!(
+        (context_sar.num, context_sar.den),
+        (9, 16),
+        "解码上下文必须继承容器 SAR"
+    );
     let mut decoder =
         FfmpegVideoDecoder::with_policy(ctx, Policy::SoftwareOnly, None).expect("video decoder");
 

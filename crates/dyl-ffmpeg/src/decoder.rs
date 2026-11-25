@@ -205,6 +205,8 @@ pub struct FfmpegVideoDecoder {
     /// Android MediaCodec 硬解的设备名；`Some` = 这一路是 mediacodec 解码器，
     /// 它直接输出 CPU 帧（不走 `hw` 的 GPU 回传）。快照据此报 `hardware`。
     mediacodec_device: Option<String>,
+    /// MediaCodec 输出帧的 SAR 在部分设备上不可信，优先使用打开解码器前的流级 SAR。
+    mediacodec_sar: Option<(i32, i32)>,
     /// GPU 帧回传的落点，缓冲跨帧复用（见 `hwaccel::prepare_cpu_frame`）
     cpu_frame: ffmpeg_next::frame::Video,
     /// 当前输出通路是按哪一路"源格式 + 尺寸"配的；帧上一变就重建
@@ -228,6 +230,7 @@ impl FfmpegVideoDecoder {
             hw_v2: None,
             v2_disabled: false,
             mediacodec_device: None,
+            mediacodec_sar: None,
             cpu_frame: ffmpeg_next::frame::Video::empty(),
             configured: None,
             fallback: FallbackWatch::new(None),
@@ -279,6 +282,9 @@ impl FfmpegVideoDecoder {
             if let Some((name, device)) =
                 crate::capabilities::mediacodec_decoder_name(ctx.id()).map(|n| (n, n.to_string()))
             {
+                // ffmpeg-next 未给 codec::Context 暴露 SAR getter；读取独占上下文字段。
+                let stream_sar = unsafe { (*ctx.as_ptr()).sample_aspect_ratio };
+                let mediacodec_sar = valid_aspect_ratio(stream_sar.num, stream_sar.den);
                 let mc_ctx = ffmpeg_next::codec::Context::from_parameters(codec_parameters(&ctx)?)
                     .map_err(|e| DylError::Decode(format!("mediacodec rebuild context: {e}")))?;
                 let mut mc_ctx = mc_ctx;
@@ -308,6 +314,7 @@ impl FfmpegVideoDecoder {
                             hw_v2: None,
                             v2_disabled: false,
                             mediacodec_device: Some(device),
+                            mediacodec_sar,
                             cpu_frame: ffmpeg_next::frame::Video::empty(),
                             // mediacodec 输出的就是 CPU 帧但格式到首帧才定（NV12/YUV420P
                             // 取决于设备），留 None 由首帧配对，避免打开时的猜测出错
@@ -346,6 +353,7 @@ impl FfmpegVideoDecoder {
                             hw_v2: Some(hw_v2),
                             v2_disabled: false,
                             mediacodec_device: None,
+                            mediacodec_sar: None,
                             cpu_frame: ffmpeg_next::frame::Video::empty(),
                             configured: None,
                             fallback: FallbackWatch::new(v2_fallback_parameters),
@@ -451,6 +459,7 @@ impl FfmpegVideoDecoder {
             hw_v2: None,
             v2_disabled: false,
             mediacodec_device: None,
+            mediacodec_sar: None,
             fallback: FallbackWatch::new(fallback_parameters),
             await_key: false,
             fallback_fail_notified: false,
@@ -654,25 +663,20 @@ impl FfmpegVideoDecoder {
     }
 }
 
-/// 帧的像素宽高比（SAR）；帧上没有（0/1）时退回解码器上下文
-///
-/// 容器（如 MP4 的 `pasp`）与 SPS VUI 都可能声明非方形像素。FFmpeg 通常把
-/// 流级 SAR 复制进 `AVCodecContext.sample_aspect_ratio` 再落到帧上，但不是
-/// 所有解复用器都这么做，所以两级都查。
-fn frame_aspect_ratio(
-    frame: &ffmpeg_next::frame::Video,
-    decoder: &ffmpeg_next::decoder::Video,
+fn valid_aspect_ratio(num: i32, den: i32) -> Option<(i32, i32)> {
+    (num > 0 && den > 0).then_some((num, den))
+}
+
+/// MediaCodec 优先使用流级 SAR；其他解码器仍允许帧级 SAR 覆盖上下文。
+fn select_aspect_ratio(
+    preferred: Option<(i32, i32)>,
+    frame: (i32, i32),
+    context: (i32, i32),
 ) -> (i32, i32) {
-    let from_frame = frame.aspect_ratio();
-    if from_frame.numerator() > 0 && from_frame.denominator() > 0 {
-        return (from_frame.numerator(), from_frame.denominator());
-    }
-    let from_context = decoder.aspect_ratio();
-    if from_context.numerator() > 0 && from_context.denominator() > 0 {
-        (from_context.numerator(), from_context.denominator())
-    } else {
-        (1, 1)
-    }
+    preferred
+        .or_else(|| valid_aspect_ratio(frame.0, frame.1))
+        .or_else(|| valid_aspect_ratio(context.0, context.1))
+        .unwrap_or((1, 1))
 }
 
 /// GPU 帧 → CPU 帧；没有本会话的硬解方案就报错
@@ -839,7 +843,14 @@ impl FfmpegVideoDecoder {
             Ok(()) => {
                 // 像素宽高比要在借用 `decoder` 的这段里读完（后面 take_planes
                 // 会再借 `&mut self`），显示尺寸等像素落地后再算
-                let (sar_num, sar_den) = frame_aspect_ratio(&frame, decoder);
+                let preferred_sar = self.mediacodec_sar;
+                let frame_sar = frame.aspect_ratio();
+                let context_sar = decoder.aspect_ratio();
+                let (sar_num, sar_den) = select_aspect_ratio(
+                    preferred_sar,
+                    (frame_sar.numerator(), frame_sar.denominator()),
+                    (context_sar.numerator(), context_sar.denominator()),
+                );
                 // 硬件帧先回传成 CPU 字节：渲染通路只认 CPU 平面（方案 5.2）
                 let from_hw = is_hw_pixel(frame.format());
                 if from_hw && self.hw_v2.is_some() && !self.v2_disabled {
@@ -1764,6 +1775,15 @@ mod tests {
         let d = FfmpegVideoDecoder::new();
         assert!(d.decoder.is_none());
         assert!(d.conversion.is_none());
+    }
+
+    #[test]
+    fn mediacodec_stream_sar_overrides_malformed_frame_sar() {
+        assert_eq!(select_aspect_ratio(Some((1, 1)), (360, 1), (1, 1)), (1, 1));
+        assert_eq!(select_aspect_ratio(Some((9, 16)), (1, 1), (9, 16)), (9, 16));
+        assert_eq!(select_aspect_ratio(None, (9, 16), (1, 1)), (9, 16));
+        assert_eq!(select_aspect_ratio(None, (0, 1), (16, 15)), (16, 15));
+        assert_eq!(select_aspect_ratio(None, (0, 1), (0, 1)), (1, 1));
     }
 
     #[test]
