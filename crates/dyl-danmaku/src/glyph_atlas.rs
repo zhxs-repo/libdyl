@@ -524,15 +524,17 @@ pub const GLYPH_CACHE_CAPACITY: usize = 8192;
 /// 压在几十 MB 以内 —— 不设上限时长视频会把内存吃到系统 OOM。
 pub const PLACEMENT_CACHE_CAPACITY: usize = 4096;
 
-/// 单帧渲染实例 — 对应一次 draw call
+/// 单帧渲染实例 — 对应一次 draw call（单 pass 合成描边+填充）
 #[derive(Debug, Clone)]
 pub struct GlyphInstance {
     /// 屏幕像素位置 [x, y, w, h]
     pub rect: [f32; 4],
     /// atlas 中的 UV 区域 [u, v, uw, vh]（归一化坐标）
     pub tex_rect: [f32; 4],
-    /// RGBA 颜色
-    pub color_rgba: [f32; 4],
+    /// 填充 RGBA 颜色
+    pub fill_color_rgba: [f32; 4],
+    /// 描边 RGBA 颜色
+    pub outline_color_rgba: [f32; 4],
 }
 
 /// 单帧渲染计划
@@ -540,28 +542,25 @@ pub struct GlyphInstance {
 pub struct RenderPlan {
     /// Atlas 快照（GPU 纹理来源）
     pub atlas: Option<Arc<GlyphAtlasSnapshot>>,
-    /// 描边实例（整批先画，压在填充之下）
-    pub outline: Vec<GlyphInstance>,
-    /// 填充实例
-    pub fill: Vec<GlyphInstance>,
+    /// 渲染实例（每个字形一个实例，单 pass 合成描边+填充）
+    pub instances: Vec<GlyphInstance>,
 }
 
 impl RenderPlan {
     pub fn empty() -> Self {
         Self {
             atlas: None,
-            outline: Vec::new(),
-            fill: Vec::new(),
+            instances: Vec::new(),
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.fill.is_empty()
+        self.instances.is_empty()
     }
 
-    /// 实例总数（outline + fill），即本帧要上传的 GPU 实例数
+    /// 实例总数，即本帧要上传的 GPU 实例数
     pub fn instance_count(&self) -> usize {
-        self.outline.len() + self.fill.len()
+        self.instances.len()
     }
 }
 

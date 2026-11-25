@@ -26,31 +26,34 @@ struct FrameUniformData {
     _pad: [f32; 2],
 }
 
-/// GPU 实例属性 — 与 WGSL 里 @location(0..2) 的 instance-rate 属性逐字节对应（48 bytes）
+/// GPU 实例属性 — 与 WGSL 里 @location(0..3) 的 instance-rate 属性逐字节对应（64 bytes）
 #[repr(C)]
 #[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable, PartialEq)]
 struct GpuGlyph {
     rect: [f32; 4],
     tex_rect: [f32; 4],
-    color: [f32; 4],
+    fill_color: [f32; 4],
+    outline_color: [f32; 4],
 }
 
 impl GpuGlyph {
     /// 实例缓冲里的字节步长
     const STRIDE: wgpu::BufferAddress = std::mem::size_of::<GpuGlyph>() as wgpu::BufferAddress;
 
-    /// 三个 instance-rate 属性的字节偏移，顺序必须与 shader 的 @location(0..2) 一致
-    const ATTR_OFFSETS: [wgpu::BufferAddress; 3] = [
+    /// 四个 instance-rate 属性的字节偏移，顺序必须与 shader 的 @location(0..3) 一致
+    const ATTR_OFFSETS: [wgpu::BufferAddress; 4] = [
         std::mem::offset_of!(GpuGlyph, rect) as wgpu::BufferAddress,
         std::mem::offset_of!(GpuGlyph, tex_rect) as wgpu::BufferAddress,
-        std::mem::offset_of!(GpuGlyph, color) as wgpu::BufferAddress,
+        std::mem::offset_of!(GpuGlyph, fill_color) as wgpu::BufferAddress,
+        std::mem::offset_of!(GpuGlyph, outline_color) as wgpu::BufferAddress,
     ];
 
     fn from_instance(inst: &GlyphInstance) -> Self {
         Self {
             rect: inst.rect,
             tex_rect: inst.tex_rect,
-            color: inst.color_rgba,
+            fill_color: inst.fill_color_rgba,
+            outline_color: inst.outline_color_rgba,
         }
     }
 }
@@ -89,24 +92,20 @@ pub(crate) fn glyph_rect_on_screen(
     ]
 }
 
-/// 把一帧的 outline/fill 实例打包进暂存数组：outline 段在前、fill 段在后
-///
-/// 两段各自连续，绘制时可用同一缓冲的两个 slice 分别实例化绘制。
-fn pack_instances(outline: &[GlyphInstance], fill: &[GlyphInstance], out: &mut Vec<GpuGlyph>) {
+/// 把一帧的实例打包进暂存数组
+fn pack_instances(instances: &[GlyphInstance], out: &mut Vec<GpuGlyph>) {
     out.clear();
-    out.reserve(outline.len() + fill.len());
-    out.extend(outline.iter().map(GpuGlyph::from_instance));
-    out.extend(fill.iter().map(GpuGlyph::from_instance));
+    out.reserve(instances.len());
+    out.extend(instances.iter().map(GpuGlyph::from_instance));
 }
 
 /// Atlas GPU 纹理缓存
 struct AtlasGpuCache {
     version: u64,
-    fill_texture: wgpu::Texture,
-    outline_texture: wgpu::Texture,
+    rg_texture: wgpu::Texture,
 }
 
-/// 本帧的 GPU 绘制资源（实例缓冲 + 两个 bind group），跨帧复用
+/// 本帧的 GPU 绘制资源（实例缓冲 + bind group），跨帧复用
 ///
 /// 只有实例数超过缓冲容量、或 atlas 版本变化时才重建；稳态每帧 0 次 GPU 资源创建。
 struct DrawCache {
@@ -116,8 +115,7 @@ struct DrawCache {
     uniform_buffer: wgpu::Buffer,
     /// 对应的 atlas 版本（bind group 绑定了具体纹理视图）
     atlas_version: u64,
-    fill_bind_group: wgpu::BindGroup,
-    outline_bind_group: wgpu::BindGroup,
+    bind_group: wgpu::BindGroup,
 }
 
 /// 实例缓冲最小容量（个），避免首帧就反复扩容
@@ -415,7 +413,7 @@ impl DanmakuEngine {
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("danmaku_bg_layout"),
             entries: &[
-                // binding(0): R8Unorm texture
+                // binding(0): RG8Unorm texture (R=fill alpha, G=outline alpha)
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
                     visibility: wgpu::ShaderStages::FRAGMENT,
@@ -487,6 +485,11 @@ impl DanmakuEngine {
                             format: wgpu::VertexFormat::Float32x4,
                             offset: GpuGlyph::ATTR_OFFSETS[2],
                             shader_location: 2,
+                        },
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x4,
+                            offset: GpuGlyph::ATTR_OFFSETS[3],
+                            shader_location: 3,
                         },
                     ],
                 }],
@@ -715,17 +718,28 @@ impl DanmakuEngine {
 
         // Phase 3: 使用最终 atlas 尺寸计算 UV 并生成 GlyphInstance
         let glyph_count: usize = frame_data.iter().map(|fd| fd.placements.len()).sum();
-        let mut outline = Vec::with_capacity(glyph_count);
-        let mut fill = Vec::with_capacity(glyph_count);
+        let mut instances = Vec::with_capacity(glyph_count);
 
         for fd in &frame_data {
+            // 描边颜色：根据文本亮度自适应对比色
+            let luminance =
+                0.299 * fd.color_rgba[0] + 0.587 * fd.color_rgba[1] + 0.114 * fd.color_rgba[2];
+            let outline_rgb = if luminance > 0.5 {
+                [0.0, 0.0, 0.0] // 亮色文本 → 黑色描边
+            } else {
+                [1.0, 1.0, 1.0] // 暗色文本 → 白色描边
+            };
+            // 描边 alpha：弱于填充，突出文本主体
+            let outline_alpha = fd.color_rgba[3] * 0.75;
+            let outline_color_rgba = [
+                outline_rgb[0],
+                outline_rgb[1],
+                outline_rgb[2],
+                outline_alpha,
+            ];
+
             for placement in fd.placements.iter() {
                 if placement.packed.width == 0 || placement.packed.height == 0 {
-                    // 两类"零尺寸"要分开：
-                    // - `glyph.width == 0`：字体压根没有这个码位的轮廓（空格、
-                    //   缺字）。本来就没东西可画，跳过是正常的。
-                    // - `glyph.width > 0` 但塞不进 atlas：**真丢字形**，弹幕会缺字。
-                    //   上面的溢出重试就是为了消灭这一类；这里计数是最后一道防线。
                     if placement.glyph.width > 0 && placement.glyph.height > 0 {
                         self.missing_glyphs += 1;
                     } else {
@@ -734,8 +748,6 @@ impl DanmakuEngine {
                     continue;
                 }
 
-                // 布局坐标已经是 surface 像素，这里只补字形在文本内的偏移。
-                // item.y 是绘制框顶边（DFM 语义），基线在框内约一个字号处。
                 let glyph_rect = glyph_rect_on_screen(
                     fd.frame_item_x,
                     fd.frame_item_y + fd.baseline_offset_y,
@@ -749,28 +761,18 @@ impl DanmakuEngine {
                     placement.packed.height as f32 / atlas_h,
                 ];
 
-                // Outline draw（黑色描边）
-                // fill/outline bitmap 已统一为 outline 尺寸（含 dilation），
-                // 两者使用相同的 rect 和 tex_rect，outline 的 dilation 已在 bitmap 中
-                outline.push(GlyphInstance {
+                instances.push(GlyphInstance {
                     rect: glyph_rect,
                     tex_rect,
-                    color_rgba: [0.0, 0.0, 0.0, fd.color_rgba[3]],
-                });
-
-                // Fill draw（彩色填充）
-                fill.push(GlyphInstance {
-                    rect: glyph_rect,
-                    tex_rect,
-                    color_rgba: fd.color_rgba,
+                    fill_color_rgba: fd.color_rgba,
+                    outline_color_rgba,
                 });
             }
         }
 
         RenderPlan {
             atlas: Some(atlas_snap),
-            outline,
-            fill,
+            instances,
         }
     }
 }
@@ -933,10 +935,8 @@ impl Overlay for DanmakuEngine {
         if !self.first_render_logged {
             self.first_render_logged = true;
             tracing::info!(
-                "DanmakuEngine: FIRST_RENDER instances={} (fill={} outline={}) atlas={}x{} v{}",
+                "DanmakuEngine: FIRST_RENDER instances={} atlas={}x{} v{}",
                 plan.instance_count(),
-                plan.fill.len(),
-                plan.outline.len(),
                 atlas.width,
                 atlas.height,
                 atlas.version,
@@ -946,7 +946,7 @@ impl Overlay for DanmakuEngine {
         // 每 300 帧输出渲染统计
         if self.frame_count.is_multiple_of(300) && self.frame_count > 0 {
             tracing::info!(
-                "DanmakuEngine: frame={} instances={} draw_calls=2 atlas_v{}",
+                "DanmakuEngine: frame={} instances={} draw_calls=1 atlas_v{}",
                 self.frame_count,
                 plan.instance_count(),
                 atlas.version,
@@ -961,25 +961,27 @@ impl Overlay for DanmakuEngine {
         };
         if needs_upload {
             let snapshot = atlas.clone();
-            // ATLAS_WIDTH = 2048 正好是 GLES 的 max_texture_dimension_2d 下限，
-            // glyph_atlas 侧已经保证高度不会涨过它。请求的 limits 只会更高，
-            // 所以这里尺寸直接用快照值即可；额外夹一次只是防御。
             let max_dim = device.limits().max_texture_dimension_2d;
             let w = snapshot.width.clamp(1, max_dim);
             let h = snapshot.height.clamp(1, max_dim);
-            let ft = create_r8_texture(device, w, h, &[], snapshot.stride);
-            let ot = create_r8_texture(device, w, h, &[], snapshot.stride);
-            upload_r8_texture(queue, &ft, &snapshot.fill_alpha, w, h, snapshot.stride);
-            upload_r8_texture(queue, &ot, &snapshot.outline_alpha, w, h, snapshot.stride);
+            let rg_texture = create_rg8_texture(device, w, h);
+            upload_rg8_texture(
+                queue,
+                &rg_texture,
+                &snapshot.fill_alpha,
+                &snapshot.outline_alpha,
+                w,
+                h,
+                snapshot.stride,
+            );
             self.atlas_cache = Some(AtlasGpuCache {
                 version: snapshot.version,
-                fill_texture: ft,
-                outline_texture: ot,
+                rg_texture,
             });
         }
-        let (fill_tex, outline_tex) = {
+        let rg_tex = {
             let cache = self.atlas_cache.as_ref().unwrap();
-            (cache.fill_texture.clone(), cache.outline_texture.clone())
+            cache.rg_texture.clone()
         };
 
         // Phase 4: 借用 pipeline 引用
@@ -992,10 +994,9 @@ impl Overlay for DanmakuEngine {
             _ => return,
         };
 
-        // Phase 5: 组装实例数据（outline 段在前、fill 段在后），单个缓冲一次上传
-        let outline_count = plan.outline.len();
-        let fill_count = plan.fill.len();
-        pack_instances(&plan.outline, &plan.fill, &mut self.instance_scratch);
+        // Phase 5: 组装实例数据，单个缓冲一次上传
+        let instance_count = plan.instances.len();
+        pack_instances(&plan.instances, &mut self.instance_scratch);
         let needed = self.instance_scratch.len();
         let atlas_version = atlas.version;
 
@@ -1019,31 +1020,21 @@ impl Overlay for DanmakuEngine {
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            let fill_view = fill_tex.create_view(&wgpu::TextureViewDescriptor::default());
-            let outline_view = outline_tex.create_view(&wgpu::TextureViewDescriptor::default());
-            let fill_bg = make_overlay_bind_group(
+            let rg_view = rg_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let bind_group = make_overlay_bind_group(
                 device,
                 bg_layout,
                 sampler,
-                &fill_view,
+                &rg_view,
                 &uniform_buffer,
-                "danmaku_fill_bg",
-            );
-            let outline_bg = make_overlay_bind_group(
-                device,
-                bg_layout,
-                sampler,
-                &outline_view,
-                &uniform_buffer,
-                "danmaku_outline_bg",
+                "danmaku_rg_bg",
             );
             self.draw_cache = Some(DrawCache {
                 capacity,
                 instance_buffer,
                 uniform_buffer,
                 atlas_version,
-                fill_bind_group: fill_bg,
-                outline_bind_group: outline_bg,
+                bind_group,
             });
             tracing::debug!(
                 "DanmakuEngine: draw cache rebuilt capacity={} needed={} atlas_v{}",
@@ -1073,7 +1064,7 @@ impl Overlay for DanmakuEngine {
             bytemuck::cast_slice(&self.instance_scratch),
         );
 
-        // 单个 overlay render pass — outline 一批 + fill 一批，共 2 次实例化 draw
+        // 单个 overlay render pass — 1 次实例化 draw（单 pass 合成描边+填充）
         //
         // 弹幕**不设 scissor**：画布是整个窗口，进出场和长句横穿 letterbox /
         // pillarbox 的黑边是预期行为。只有空 surface（最小化、尺寸未知）才跳过绘制。
@@ -1096,24 +1087,14 @@ impl Overlay for DanmakuEngine {
                 ..Default::default()
             });
             pass.set_pipeline(pipeline);
-
-            if outline_count > 0 {
-                pass.set_bind_group(0, &cache.outline_bind_group, &[]);
-                pass.set_vertex_buffer(
-                    0,
-                    cache
-                        .instance_buffer
-                        .slice(0..(outline_count as u64) * GpuGlyph::STRIDE),
-                );
-                pass.draw(0..4, 0..outline_count as u32);
-            }
-            if fill_count > 0 {
-                let start = (outline_count as u64) * GpuGlyph::STRIDE;
-                let end = start + (fill_count as u64) * GpuGlyph::STRIDE;
-                pass.set_bind_group(0, &cache.fill_bind_group, &[]);
-                pass.set_vertex_buffer(0, cache.instance_buffer.slice(start..end));
-                pass.draw(0..4, 0..fill_count as u32);
-            }
+            pass.set_bind_group(0, &cache.bind_group, &[]);
+            pass.set_vertex_buffer(
+                0,
+                cache
+                    .instance_buffer
+                    .slice(0..(instance_count as u64) * GpuGlyph::STRIDE),
+            );
+            pass.draw(0..4, 0..instance_count as u32);
         }
     }
 
@@ -1163,16 +1144,10 @@ fn color_u32_to_f32_array(color: u32, alpha: f32) -> [f32; 4] {
     [r, g, b, alpha]
 }
 
-/// 创建 R8Unorm 纹理
-fn create_r8_texture(
-    device: &wgpu::Device,
-    width: u32,
-    height: u32,
-    _data: &[u8],
-    _stride: usize,
-) -> wgpu::Texture {
+/// 创建 RG8Unorm 纹理（R=fill alpha, G=outline alpha）
+fn create_rg8_texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("danmaku_atlas_r8"),
+        label: Some("danmaku_atlas_rg8"),
         size: wgpu::Extent3d {
             width: width.max(1),
             height: height.max(1),
@@ -1181,77 +1156,56 @@ fn create_r8_texture(
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::R8Unorm,
+        format: wgpu::TextureFormat::Rg8Unorm,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     })
 }
 
-/// 上传 R8 纹理数据
-fn upload_r8_texture(
+/// 上传 RG8 纹理数据（将 fill/outline 两个 R8 平面交织为 RG8）
+fn upload_rg8_texture(
     queue: &wgpu::Queue,
     texture: &wgpu::Texture,
-    data: &[u8],
+    fill_alpha: &[u8],
+    outline_alpha: &[u8],
     width: u32,
     height: u32,
     stride: usize,
 ) {
-    if data.is_empty() {
+    if fill_alpha.is_empty() && outline_alpha.is_empty() {
         return;
     }
-    // 如果 stride == width，可以直接上传
-    if stride == width as usize {
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            data,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(width),
-                rows_per_image: Some(height),
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
-    } else {
-        // stride != width，需要逐行复制
-        let mut tight = Vec::with_capacity((width * height) as usize);
-        for row in 0..height as usize {
-            let start = row * stride;
-            let end = start + width as usize;
-            if end <= data.len() {
-                tight.extend_from_slice(&data[start..end]);
-            } else {
-                tight.extend(std::iter::repeat_n(0u8, width as usize));
-            }
+    let rg_stride = width as usize * 2;
+    let mut rg_data = vec![0u8; rg_stride * height as usize];
+    for row in 0..height as usize {
+        let src_start = row * stride;
+        let dst_start = row * rg_stride;
+        for col in 0..width as usize {
+            let si = src_start + col;
+            let di = dst_start + col * 2;
+            rg_data[di] = fill_alpha.get(si).copied().unwrap_or(0);
+            rg_data[di + 1] = outline_alpha.get(si).copied().unwrap_or(0);
         }
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &tight,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(width),
-                rows_per_image: Some(height),
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
     }
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &rg_data,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(rg_stride as u32),
+            rows_per_image: Some(height),
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
 }
 
 #[cfg(test)]
@@ -1263,7 +1217,8 @@ mod tests {
         GlyphInstance {
             rect: [x, 0.0, 1.0, 1.0],
             tex_rect: [0.0, 0.0, 1.0, 1.0],
-            color_rgba: [1.0, 1.0, 1.0, 1.0],
+            fill_color_rgba: [1.0, 1.0, 1.0, 1.0],
+            outline_color_rgba: [0.0, 0.0, 0.0, 1.0],
         }
     }
 
@@ -1341,11 +1296,10 @@ mod tests {
     }
 
     #[test]
-    fn pack_orders_outline_before_fill() {
-        let outline = vec![glyph(1.0), glyph(2.0)];
-        let fill = vec![glyph(3.0), glyph(4.0)];
+    fn pack_preserves_instance_order() {
+        let instances = vec![glyph(1.0), glyph(2.0), glyph(3.0), glyph(4.0)];
         let mut out = Vec::new();
-        pack_instances(&outline, &fill, &mut out);
+        pack_instances(&instances, &mut out);
 
         assert_eq!(out.len(), 4);
         assert_eq!(out[0].rect[0], 1.0);
@@ -1360,7 +1314,7 @@ mod tests {
             .iter()
             .map(GpuGlyph::from_instance)
             .collect::<Vec<_>>();
-        pack_instances(&[], &[glyph(1.0)], &mut out);
+        pack_instances(&[glyph(1.0)], &mut out);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].rect[0], 1.0);
     }
@@ -1368,7 +1322,7 @@ mod tests {
     #[test]
     fn pack_empty_plan_yields_empty_buffer() {
         let mut out = vec![GpuGlyph::from_instance(&glyph(0.0))];
-        pack_instances(&[], &[], &mut out);
+        pack_instances(&[], &mut out);
         assert!(out.is_empty());
     }
 
@@ -1459,7 +1413,7 @@ mod tests {
         while t <= 3400.0 {
             engine.frame_count += 1;
             let plan = engine.build_render_plan_internal(t);
-            let visible = plan.fill.len() / 2; // outline + fill 数量相同
+            let visible = plan.instances.len();
             total_visible += visible;
             if visible > peak_visible {
                 peak_visible = visible;
@@ -1467,12 +1421,6 @@ mod tests {
             }
             if visible > 0 {
                 frames_with_glyphs += 1;
-                // 每条可见弹幕至少要有一个可绘制字形，否则就是"显示不全"
-                assert_eq!(
-                    plan.fill.len(),
-                    plan.outline.len(),
-                    "t={t:.1}: outline/fill 实例数必须一致"
-                );
             }
             t += 1.0 / 15.0;
         }
