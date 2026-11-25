@@ -114,6 +114,20 @@ fn clamp_to_limits(width: u32, height: u32, max_dimension: u32) -> (u32, u32) {
     )
 }
 
+/// Android/GLES 的 swapchain 可能仍是宿主窗口尺寸，而 Flutter 只显示配置的控件区域。
+/// 画面按可见区域排布；原生纹理更小时夹紧，避免 viewport 越过渲染目标。
+fn visible_surface_size(
+    configured_width: u32,
+    configured_height: u32,
+    texture_width: u32,
+    texture_height: u32,
+) -> (u32, u32) {
+    (
+        configured_width.clamp(1, texture_width),
+        configured_height.clamp(1, texture_height),
+    )
+}
+
 struct ExtRenderState {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -133,6 +147,8 @@ struct ExtRenderState {
     surface_attached: Arc<AtomicBool>,
     /// 与提交线程共享的 surface lost 标志（present_frame 写，take_surface_lost 读）
     surface_lost: Arc<AtomicBool>,
+    /// 已上报的配置/纹理尺寸不一致，避免每帧重复刷日志
+    surface_size_mismatch: Option<(u32, u32, u32, u32)>,
 }
 
 impl ExtRenderState {
@@ -236,6 +252,7 @@ impl ExtRenderState {
                 scale_factor: handle.scale_factor,
                 surface_attached,
                 surface_lost,
+                surface_size_mismatch: None,
             },
             gpu_device,
         ))
@@ -280,6 +297,7 @@ impl ExtRenderState {
         });
         self.surface = None;
         self.surface_config = None;
+        self.surface_size_mismatch = None;
         self.compositor.clear_frame();
     }
 
@@ -401,8 +419,38 @@ impl ExtRenderState {
             }
         };
 
-        let surf_w = surface_texture.texture.width();
-        let surf_h = surface_texture.texture.height();
+        let texture_width = surface_texture.texture.width();
+        let texture_height = surface_texture.texture.height();
+        let (configured_width, configured_height) = self
+            .surface_config
+            .as_ref()
+            .map(|config| (config.width, config.height))
+            .unwrap_or((texture_width, texture_height));
+        let (surf_w, surf_h) = visible_surface_size(
+            configured_width,
+            configured_height,
+            texture_width,
+            texture_height,
+        );
+        if (surf_w, surf_h) != (texture_width, texture_height) {
+            let mismatch = (
+                configured_width,
+                configured_height,
+                texture_width,
+                texture_height,
+            );
+            if self.surface_size_mismatch != Some(mismatch) {
+                tracing::warn!(
+                    configured = %format!("{configured_width}x{configured_height}"),
+                    texture = %format!("{texture_width}x{texture_height}"),
+                    visible = %format!("{surf_w}x{surf_h}"),
+                    "external surface texture differs from configured view; rendering to visible region"
+                );
+                self.surface_size_mismatch = Some(mismatch);
+            }
+        } else {
+            self.surface_size_mismatch = None;
+        }
         let (video_w, video_h) = self.compositor.video_size();
         let view = surface_texture
             .texture
@@ -915,6 +963,18 @@ mod tests {
         assert_eq!(clamp_to_limits(3840, 2160, 8192), (3840, 2160));
         assert_eq!(clamp_to_limits(16384, 900, 8192), (8192, 900));
         assert_eq!(clamp_to_limits(0, 0, 2048), (1, 1));
+    }
+
+    #[test]
+    fn visible_area_prefers_configured_view_size() {
+        assert_eq!(visible_surface_size(1080, 750, 1080, 2116), (1080, 750));
+        assert_eq!(visible_surface_size(1080, 750, 1080, 750), (1080, 750));
+    }
+
+    #[test]
+    fn visible_area_clamps_to_smaller_native_texture() {
+        assert_eq!(visible_surface_size(1080, 750, 640, 480), (640, 480));
+        assert_eq!(visible_surface_size(0, 0, 640, 480), (1, 1));
     }
 
     #[test]

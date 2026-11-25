@@ -1002,19 +1002,20 @@ class _PlayerPageState extends State<PlayerPage> {
                     setState(() => _error = null);
                     _fire(client.setDecodeMode(mode));
                   },
-            items: const [
-              DropdownMenuItem(
+            items: [
+              const DropdownMenuItem(
                 value: DecodeMode.software,
                 child: Text('Software'),
               ),
-              DropdownMenuItem(
+              const DropdownMenuItem(
                 value: DecodeMode.auto,
                 child: Text('Hardware (auto)'),
               ),
-              DropdownMenuItem(
-                value: DecodeMode.zeroCopy,
-                child: Text('Zero-copy (D3D12VA)'),
-              ),
+              if (Platform.isWindows)
+                const DropdownMenuItem(
+                  value: DecodeMode.zeroCopy,
+                  child: Text('Zero-copy (D3D12VA)'),
+                ),
             ],
           ),
         ),

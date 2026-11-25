@@ -316,6 +316,7 @@ impl Pipeline {
         self.input_stall_timeout = input_stall_grace(url);
 
         // 重置状态
+        output.clear_last_cpu_frame();
         self.shutdown.store(false, Ordering::Release);
         self.demux_complete.store(false, Ordering::Release);
         self.demux_progress.store(0, Ordering::Release);

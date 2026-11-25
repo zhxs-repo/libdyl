@@ -8,8 +8,8 @@
 /// - 其他平台：显示 [DylVideoView.placeholder] 或占位提示。
 ///
 /// 自动监听 App 生命周期（Android）：
-/// - `AppLifecycleState.paused` → `client.detachSurface()`
-/// - `AppLifecycleState.resumed` → 重新获取 Surface 并 `client.attachSurface()`
+/// - `AppLifecycleState.paused/hidden` → 暂停播放并 `client.detachSurface()`
+/// - `AppLifecycleState.resumed` → 重新获取 Surface 并 `client.attachSurface()`，不自动续播
 library;
 
 import 'dart:async';
@@ -172,42 +172,45 @@ class _DylVideoViewState extends State<DylVideoView>
       }
     } else if (call.method == 'onSurfaceResized') {
       final viewId = _viewId;
-      if (viewId != null && _surfaceReady) {
-        // Ask for the current size only. getNativeWindow also hands out a +1
-        // ANativeWindow reference, which has to be given straight back since
-        // this path only resizes the surface Rust already holds.
-        int? borrowed;
-        try {
-          final result = await _channel.invokeMethod<Map<dynamic, dynamic>>(
-            'getNativeWindow',
-            {'viewId': viewId, 'generation': _surfaceGeneration},
-          );
-          borrowed = result?['nativeWindow'] as int? ?? 0;
-          final width = result?['width'] as int? ?? 0;
-          final height = result?['height'] as int? ?? 0;
-          if (width > 0 && height > 0) {
-            final handle = _surfaceHandle;
-            if (handle != null) {
-              widget.client.resizeSurface(
-                HandleSurfaceDescriptor(
-                  kind: SurfaceKind.androidNativeWindow,
-                  handle: handle,
-                  width: width,
-                  height: height,
-                  scaleFactor: _scaleFactor,
-                ),
-              );
-            }
-            debugPrint('DylVideoView: resized to ${width}x$height');
+      if (viewId == null) return;
+      if (!_surfaceReady) {
+        unawaited(_attachSurface(viewId));
+        return;
+      }
+      // Ask for the current size only. getNativeWindow also hands out a +1
+      // ANativeWindow reference, which has to be given straight back since
+      // this path only resizes the surface Rust already holds.
+      int? borrowed;
+      try {
+        final result = await _channel.invokeMethod<Map<dynamic, dynamic>>(
+          'getNativeWindow',
+          {'viewId': viewId, 'generation': _surfaceGeneration},
+        );
+        borrowed = result?['nativeWindow'] as int? ?? 0;
+        final width = result?['width'] as int? ?? 0;
+        final height = result?['height'] as int? ?? 0;
+        if (width > 0 && height > 0) {
+          final handle = _surfaceHandle;
+          if (handle != null) {
+            widget.client.resizeSurface(
+              HandleSurfaceDescriptor(
+                kind: SurfaceKind.androidNativeWindow,
+                handle: handle,
+                width: width,
+                height: height,
+                scaleFactor: _scaleFactor,
+              ),
+            );
           }
-        } on PlatformException catch (e) {
-          debugPrint('DylVideoView: resize failed: ${e.message}');
-        } on DylException catch (e) {
-          debugPrint('DylVideoView: resizeSurface failed: $e');
-        } finally {
-          if (borrowed != null && borrowed != 0) {
-            await _releaseNativeWindow(borrowed);
-          }
+          debugPrint('DylVideoView: resized to ${width}x$height');
+        }
+      } on PlatformException catch (e) {
+        debugPrint('DylVideoView: resize failed: ${e.message}');
+      } on DylException catch (e) {
+        debugPrint('DylVideoView: resizeSurface failed: $e');
+      } finally {
+        if (borrowed != null && borrowed != 0) {
+          await _releaseNativeWindow(borrowed);
         }
       }
     }
@@ -232,6 +235,10 @@ class _DylVideoViewState extends State<DylVideoView>
     // Windows keeps the child HWND alive while minimized or unfocused; the
     // swapchain stays valid, so there is nothing to detach.
     if (_isWindows) return;
+    if (Platform.isAndroid &&
+        (state == AppLifecycleState.paused || state == AppLifecycleState.hidden)) {
+      _pausePlaybackForBackground();
+    }
     switch (state) {
       case AppLifecycleState.paused:
       case AppLifecycleState.hidden:
@@ -250,6 +257,24 @@ class _DylVideoViewState extends State<DylVideoView>
       case AppLifecycleState.detached:
         _detachCurrentSurface();
         break;
+    }
+  }
+
+  void _pausePlaybackForBackground() {
+    if (!mounted || widget.client.isDisposed) return;
+    try {
+      if (widget.client.snapshot().state != PlayerState.playing) return;
+      // 只暂停不自动续播，避免回前台时突然恢复播放。
+      unawaited(
+        widget.client.pause().then<void>(
+          (_) {},
+          onError: (Object error) {
+            debugPrint('DylVideoView: background pause failed: $error');
+          },
+        ),
+      );
+    } catch (error) {
+      debugPrint('DylVideoView: background pause failed: $error');
     }
   }
 

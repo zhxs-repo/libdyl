@@ -390,6 +390,11 @@ impl Engine {
         let old = self.shared.output.replace(Box::new(renderer));
         *self.shared.gpu_device.lock() = gpu_device;
         *self.shared.surface.lock() = SurfaceRuntime::attached(kind, width, height, scale_factor);
+        if let Some(frame) = self.shared.output.last_cpu_frame() {
+            if let Err(e) = self.shared.output.submit(&frame) {
+                tracing::warn!("reattach: restore last CPU frame failed: {e}");
+            }
+        }
         self.retire_replaced_output(old, "attach");
 
         self.notify_control(Some(Event::SurfaceAttached(SurfaceAttached {

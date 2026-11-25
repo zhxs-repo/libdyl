@@ -246,12 +246,15 @@ impl VideoOutput for NullOutput {
 /// pipeline 只在本对象上提交帧，不感知 Surface 生命周期。
 pub struct OutputSlot {
     output: Mutex<Box<dyn VideoOutput>>,
+    /// Surface 重建时恢复暂停/EOF 画面；只缓存 CPU 帧，GPU 句柄跨设备无效。
+    last_cpu_frame: Mutex<Option<Arc<VideoFrame>>>,
 }
 
 impl OutputSlot {
     pub fn new(output: Box<dyn VideoOutput>) -> Arc<Self> {
         Arc::new(Self {
             output: Mutex::new(output),
+            last_cpu_frame: Mutex::new(None),
         })
     }
 
@@ -260,7 +263,19 @@ impl OutputSlot {
     }
 
     pub fn submit(&self, frame: &Arc<VideoFrame>) -> Result<()> {
-        self.output.lock().submit_frame(frame)
+        self.output.lock().submit_frame(frame)?;
+        if frame.gpu_texture.is_none() {
+            *self.last_cpu_frame.lock() = Some(Arc::clone(frame));
+        }
+        Ok(())
+    }
+
+    pub fn last_cpu_frame(&self) -> Option<Arc<VideoFrame>> {
+        self.last_cpu_frame.lock().clone()
+    }
+
+    pub fn clear_last_cpu_frame(&self) {
+        *self.last_cpu_frame.lock() = None;
     }
 
     pub fn resize(&self, width: u32, height: u32) -> Result<()> {
@@ -357,6 +372,18 @@ mod tests {
         assert_eq!(old.stats().dropped_frames, 1);
         slot.submit(&Arc::new(frame())).unwrap();
         assert_eq!(slot.stats().dropped_frames, 1);
+    }
+
+    #[test]
+    fn slot_retains_last_cpu_frame_across_output_replace() {
+        let slot = OutputSlot::null();
+        let frame = Arc::new(frame());
+        slot.submit(&frame).unwrap();
+        slot.replace(Box::new(NullOutput::new()));
+        let restored = slot.last_cpu_frame().expect("last CPU frame");
+        assert!(Arc::ptr_eq(&frame, &restored));
+        slot.clear_last_cpu_frame();
+        assert!(slot.last_cpu_frame().is_none());
     }
 
     #[test]

@@ -107,6 +107,19 @@ impl OverlayArea {
         self
     }
 
+    /// 帧上传后刷新视频几何，避免首帧仍使用构造 area 时的 0x0 或上一帧尺寸。
+    pub fn with_video_size(mut self, video_width: u32, video_height: u32) -> Self {
+        self.video_width = video_width;
+        self.video_height = video_height;
+        self.video_rect = fit_video_rect(
+            self.surface_width,
+            self.surface_height,
+            video_width,
+            video_height,
+        );
+        self
+    }
+
     /// **弹幕**的布局画布：整个 surface，不受画面矩形约束
     pub fn surface_rect(&self) -> VideoRect {
         (
@@ -363,6 +376,15 @@ mod tests {
     fn zero_video_falls_back_to_full_surface() {
         let r = fit_video_rect(1080, 2340, 0, 0);
         assert_eq!(r, (0.0, 0.0, 1080.0, 2340.0));
+    }
+
+    #[test]
+    fn first_frame_refreshes_geometry_without_losing_scale_factor() {
+        let area = OverlayArea::new(1080, 750, 0, 0)
+            .with_scale_factor(3.0)
+            .with_video_size(640, 360);
+        assert_eq!(area.video_rect, (0.0, 71.0, 1080.0, 608.0));
+        assert_eq!(area.scale_factor, 3.0);
     }
 
     /// 裁剪区间必须正好是画面矩形，且不能超出 surface（wgpu 会校验 scissor）

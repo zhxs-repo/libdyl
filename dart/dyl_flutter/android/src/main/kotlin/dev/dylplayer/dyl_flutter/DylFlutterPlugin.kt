@@ -332,6 +332,23 @@ class DylPlatformSurfaceView(
 
     init {
         surfaceView.holder.addCallback(this)
+        surfaceView.addOnLayoutChangeListener { view, _, _, _, _, oldLeft, oldTop, oldRight, oldBottom ->
+            if (oldRight - oldLeft != view.width || oldBottom - oldTop != view.height) {
+                updateSurfaceSize(view.width, view.height)
+            }
+        }
+    }
+
+    private fun updateSurfaceSize(width: Int, height: Int) {
+        if (width <= 0 || height <= 0 ||
+            (width == viewWidth && height == viewHeight)
+        ) return
+        val holder = surfaceHolder ?: return
+        // 横屏平板进入全屏只改 view 布局，不一定重建 SurfaceHolder；旧 buffer 会被系统拉伸。
+        holder.setFixedSize(width, height)
+        viewWidth = width
+        viewHeight = height
+        plugin.notifySurfaceEvent("onSurfaceResized", viewId)
     }
 
     override fun getView(): SurfaceView = surfaceView
@@ -368,19 +385,19 @@ class DylPlatformSurfaceView(
     override fun surfaceCreated(holder: SurfaceHolder) {
         surfaceHolder = holder
         isSurfaceValid = true
-        viewWidth = holder.surfaceFrame.width()
-        viewHeight = holder.surfaceFrame.height()
+        val width = surfaceView.width
+        val height = surfaceView.height
+        if (width > 0 && height > 0) {
+            holder.setFixedSize(width, height)
+            viewWidth = width
+            viewHeight = height
+        }
         plugin.notifySurfaceEvent("onSurfaceCreated", viewId)
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-        val sizeChanged = width != viewWidth || height != viewHeight
         surfaceHolder = holder
-        viewWidth = width
-        viewHeight = height
-        if (sizeChanged) {
-            plugin.notifySurfaceEvent("onSurfaceResized", viewId)
-        }
+        updateSurfaceSize(surfaceView.width, surfaceView.height)
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {

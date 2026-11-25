@@ -383,6 +383,7 @@ impl FrameCompositor {
             }
         };
 
+        let area = area.with_video_size(self.display_width, self.display_height);
         self.render_scene(encoder, view, area, pts);
         self.last_pts = pts;
         self.invalidated = false;
@@ -437,16 +438,9 @@ impl FrameCompositor {
             );
         }
         // 显示尺寸可能只随 SAR 变化（编码尺寸不变），每次上帧都同步
-        self.display_width = if frame.display_width > 0 {
-            frame.display_width
-        } else {
-            frame.width
-        };
-        self.display_height = if frame.display_height > 0 {
-            frame.display_height
-        } else {
-            frame.height
-        };
+        let (display_width, display_height) = frame_display_size(frame);
+        self.display_width = display_width;
+        self.display_height = display_height;
 
         // 矩阵系数与量程每帧更新：写错是画质错误而不是抖动
         self.queue
@@ -874,6 +868,20 @@ mod tests {
         assert_eq!(queue.pop().and_then(|f| f.pts), Some(2));
         assert_eq!(queue.pop().and_then(|f| f.pts), Some(3));
         assert!(queue.pop().is_none());
+    }
+
+    #[test]
+    fn frame_display_size_applies_sar_and_falls_back_to_coded_size() {
+        let mut video = frame(None);
+        video.width = 1920;
+        video.height = 1080;
+        video.display_width = 0;
+        video.display_height = 0;
+        assert_eq!(frame_display_size(&video), (1920, 1080));
+
+        video.display_width = 608;
+        video.display_height = 1080;
+        assert_eq!(frame_display_size(&video), (608, 1080));
     }
 
     /// ADR-14：帧尺寸超出设备纹理上限时报错，而不是缩放或让 wgpu 在建纹理时炸
