@@ -4,7 +4,7 @@
 //! 当 `CpalOutput::init` 因找不到设备失败时，`Pipeline::start` 换成此实现，
 //! 视频仍能播放，load_file 不会因环境缺音频设备而失败。
 
-use dyl_core::Result;
+use dyl_core::{AudioFormat, Result};
 use dyl_ffmpeg::AudioFrame;
 
 use crate::traits::AudioOutput;
@@ -26,7 +26,7 @@ impl Default for NullAudioOutput {
 }
 
 impl AudioOutput for NullAudioOutput {
-    fn init(&mut self, _sample_rate: u32, _channels: u32) -> Result<()> {
+    fn init(&mut self, _format: &AudioFormat) -> Result<()> {
         Ok(())
     }
 

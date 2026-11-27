@@ -182,7 +182,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 
-use dyl_core::{DylError, Result};
+use dyl_core::{AudioFormat, ChannelLayout, DylError, Result};
 use dyl_ffmpeg::AudioFrame;
 use parking_lot::Mutex;
 
@@ -217,9 +217,10 @@ pub struct AaudioOutput {
     device_scratch: Vec<f32>,
     /// 设备变化标志：AAudio error callback 设置，audio_output_loop 检测并调用 reinit
     needs_reinit: Arc<AtomicBool>,
-    /// 源采样率/声道数：reinit 时用它们重新初始化
+    /// 源格式：reinit 时用它们重新初始化，布局不能丢
     src_sample_rate: u32,
     src_channels: u32,
+    src_layout: ChannelLayout,
 }
 
 // SAFETY: AaudioOutput is only used from a dedicated audio thread.
@@ -258,6 +259,7 @@ impl AaudioOutput {
             needs_reinit: Arc::new(AtomicBool::new(false)),
             src_sample_rate: 0,
             src_channels: 0,
+            src_layout: ChannelLayout::Unspecified,
         }
     }
 
@@ -282,11 +284,25 @@ impl Default for AaudioOutput {
 
 #[cfg(target_os = "android")]
 impl AudioOutput for AaudioOutput {
-    fn init(&mut self, sample_rate: u32, channels: u32) -> Result<()> {
-        tracing::info!("AaudioOutput::init: {}Hz {}ch", sample_rate, channels);
+    fn init(&mut self, format: &AudioFormat) -> Result<()> {
+        let AudioFormat {
+            sample_rate,
+            channels,
+            channel_layout,
+            ..
+        } = format;
+        let sample_rate = *sample_rate;
+        let channels = *channels;
+        tracing::info!(
+            "AaudioOutput::init: {}Hz {}ch layout={:?}",
+            sample_rate,
+            channels,
+            channel_layout
+        );
 
         self.src_sample_rate = sample_rate;
         self.src_channels = channels;
+        self.src_layout = channel_layout.clone();
 
         // 流的实际格式（设备可能不接受请求的采样率/声道数）
         let mut dev_rate = sample_rate;
@@ -380,7 +396,13 @@ impl AudioOutput for AaudioOutput {
 
         // 转换器按流的**实际**格式建：设备改了声道数而转换器仍按源声道写入，
         // AAudioStream_write 会按设备的声道数解释缓冲区，越界读或静音。
-        self.converter = AudioConverter::new(sample_rate, channels, dev_rate, dev_ch);
+        self.converter = AudioConverter::with_layout(
+            sample_rate,
+            channels,
+            dev_rate,
+            dev_ch,
+            channel_layout.clone(),
+        );
         tracing::info!(
             "AaudioOutput: stream started ({}Hz {}ch → 设备 {}Hz {}ch)",
             sample_rate,
@@ -559,7 +581,12 @@ impl AudioOutput for AaudioOutput {
         }
         self.buffer.lock().clear();
         self.converter.reset();
-        match self.init(self.src_sample_rate, self.src_channels) {
+        let format = AudioFormat::new(
+            self.src_sample_rate,
+            self.src_channels,
+            self.src_layout.clone(),
+        );
+        match self.init(&format) {
             Ok(()) => {
                 self.needs_reinit.store(false, Ordering::Release);
                 Ok(())

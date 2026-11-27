@@ -104,6 +104,10 @@ pub struct AudioStreamInfo {
     pub codec: String,
     pub channels: u32,
     pub sample_rate: u32,
+    /// 实际启用的输出模式：`pcm` 或 `passthrough`。旧契约夹具没有该字段，
+    /// 因此默认缺失表示 `pcm`，不破坏已有客户端。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

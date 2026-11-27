@@ -413,10 +413,10 @@ fn draw_controls(
     });
 }
 
-/// 音轨与字幕轨菜单，数据源就是 `media.tracks`。
+/// 音轨、字幕轨与视频轨菜单，数据源就是 `media.tracks`。
 ///
-/// 视频轨不列：内核对 `kind: video` 直接 `not_supported`，列出来等于撒谎。
-/// 文本与位图字幕都可切；只有内核认不出的编码保持禁用并给出原因。
+/// 三类轨都可切；文本与位图字幕、常见视频编码都可切，只有内核认不出的编码
+/// 保持禁用并给出原因。
 fn draw_track_menus(ui: &mut egui::Ui, snapshot: &Snapshot, actions: &mut Vec<UiAction>) {
     let Some(media) = &snapshot.media else {
         return;
@@ -424,7 +424,11 @@ fn draw_track_menus(ui: &mut egui::Ui, snapshot: &Snapshot, actions: &mut Vec<Ui
     // 换轨要重开解码管线并经过 loading，中途再点只会拿到 superseded/busy
     let switching = snapshot.state == PlayerState::Loading;
 
-    for (kind, title) in [(TrackKind::Audio, "音轨"), (TrackKind::Subtitle, "字幕轨")] {
+    for (kind, title) in [
+        (TrackKind::Video, "视频轨"),
+        (TrackKind::Audio, "音轨"),
+        (TrackKind::Subtitle, "字幕轨"),
+    ] {
         let tracks: Vec<&TrackInfo> = media
             .tracks
             .iter()
@@ -465,7 +469,10 @@ fn draw_track_menu(
                         index: track.index,
                     }));
                 } else if !switchable {
-                    response.on_hover_text("该字幕编码内核不支持，无法切换");
+                    response.on_hover_text(format!(
+                        "该{}编码内核不支持，无法切换",
+                        kind_name(track.kind)
+                    ));
                 }
             }
         });
@@ -523,11 +530,35 @@ fn decode_label(decode: &DecodeSnapshot) -> String {
     }
 }
 
-/// 可切换的轨道：视频轨不可切（内核对 `kind: video` 直接拒绝）；
-/// 字幕轨认文本与位图两套编码，`unknown`/未识别编码保持禁用。
+fn kind_name(kind: TrackKind) -> &'static str {
+    match kind {
+        TrackKind::Video => "视频",
+        TrackKind::Audio => "音频",
+        TrackKind::Subtitle => "字幕",
+    }
+}
+
+/// 可切换的轨道：视频/音频按 codec 白名单（未识别的 `unknown` 不放行，
+/// 免得点了只拿到异步错误）；字幕轨认文本与位图两套编码。
 fn track_switchable(track: &TrackInfo) -> bool {
     match track.kind {
-        TrackKind::Video => false,
+        TrackKind::Video => matches!(
+            track.codec.as_str(),
+            "h264"
+                | "h265"
+                | "vp9"
+                | "av1"
+                | "mpeg2video"
+                | "vc1"
+                | "wmv3"
+                | "vp8"
+                | "mpeg4"
+                | "h263"
+                | "mjpeg"
+                | "dvvideo"
+                | "prores"
+                | "theora"
+        ),
         TrackKind::Audio => true,
         TrackKind::Subtitle => matches!(
             track.codec.as_str(),
@@ -817,7 +848,9 @@ mod tests {
         // 内核认不出的 codec 统一报 unknown，保持禁用。
         assert!(!track_switchable(&track(TrackKind::Subtitle, "unknown")));
         assert!(track_switchable(&track(TrackKind::Audio, "flac")));
-        assert!(!track_switchable(&track(TrackKind::Video, "h264")));
+        assert!(track_switchable(&track(TrackKind::Video, "h264")));
+        assert!(track_switchable(&track(TrackKind::Video, "av1")));
+        assert!(!track_switchable(&track(TrackKind::Video, "unknown")));
     }
 
     #[test]

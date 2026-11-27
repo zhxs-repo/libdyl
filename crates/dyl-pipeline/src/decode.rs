@@ -3,7 +3,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, SendTimeoutError, Sender};
-use dyl_ffmpeg::{AudioDecoder, AudioFrame, Packet, VideoDecoder, VideoFrame};
+use dyl_core::AudioOutputMode;
+#[cfg(test)]
+use dyl_ffmpeg::AudioFrame;
+use dyl_ffmpeg::{AudioData, AudioDecoder, CompressedAudioFrame, Packet, VideoDecoder, VideoFrame};
 
 use crate::event::PipelineEvent;
 use crate::pipeline::Pipeline;
@@ -340,9 +343,10 @@ pub fn audio_decode_loop(
     pipeline: Arc<Pipeline>,
     mut decoder: Box<dyn AudioDecoder>,
     audio_pkt_rx: Receiver<Stamped<Packet>>,
-    audio_frame_tx: Sender<Stamped<AudioFrame>>,
+    audio_frame_tx: Sender<Stamped<AudioData>>,
+    mode: AudioOutputMode,
 ) -> dyl_core::Result<()> {
-    tracing::info!("audio_decode_loop started");
+    tracing::info!("audio_decode_loop started (mode={:?})", mode);
 
     let mut last_seek_gen: u64 = 0;
     let mut frame_count: u64 = 0;
@@ -383,6 +387,32 @@ pub fn audio_decode_loop(
                     continue;
                 }
 
+                // 直通：压缩包不进解码器，原样交给输出侧封 IEC 61937。
+                if let AudioOutputMode::Passthrough(codec) = mode {
+                    let packet = &stamped.item;
+                    let compressed = CompressedAudioFrame {
+                        pts: packet.pts,
+                        time_base: packet.time_base,
+                        duration: packet.duration,
+                        sample_rate: 48_000,
+                        codec: codec.into(),
+                        data: packet.data.clone(),
+                    };
+                    let stamped = Stamped::new(gen_now, AudioData::Compressed(compressed));
+                    match handoff(
+                        &pipeline,
+                        &audio_frame_tx,
+                        stamped,
+                        "audio passthrough handoff",
+                        HANDOFF_TIMEOUT,
+                    ) {
+                        Handoff::Delivered => watch.progress(),
+                        Handoff::Closed => return Ok(()),
+                        Handoff::Abandoned => watch.excuse(),
+                    }
+                    continue;
+                }
+
                 if let Err(e) = decoder.submit_packet(&stamped.item) {
                     tracing::warn!("audio decode submit_packet: {}", e);
                     continue;
@@ -394,7 +424,7 @@ pub fn audio_decode_loop(
                             if frame_count.is_multiple_of(100) {
                                 tracing::info!("audio_decode: decoded {} frames", frame_count);
                             }
-                            let stamped = Stamped::new(gen_now, frame);
+                            let stamped = Stamped::new(gen_now, AudioData::Pcm(frame));
                             match handoff(
                                 &pipeline,
                                 &audio_frame_tx,
@@ -432,7 +462,9 @@ pub fn audio_decode_loop(
     // 尾部滞留的采样必须排空：AAC 解码器压着最后 1~2 帧（约 1024 采样），
     // 不取出来音频主时钟就停在片长之前，播放结束判定永远等不到，
     // 听感上则是结尾被切掉一小截
-    if !pipeline.shutdown.load(Ordering::Acquire) {
+    if !pipeline.shutdown.load(Ordering::Acquire)
+        && !matches!(mode, AudioOutputMode::Passthrough(_))
+    {
         let gen = pipeline.seek_generation.load(Ordering::Acquire);
         if decoder.send_eof().is_ok() {
             drain_decoder(
@@ -441,7 +473,7 @@ pub fn audio_decode_loop(
                 gen,
                 "audio",
                 DRAIN_TIMEOUT,
-                || decoder.receive_frame(),
+                || decoder.receive_frame().map(|f| f.map(AudioData::Pcm)),
             );
         }
     }
@@ -578,6 +610,7 @@ mod tests {
                     time_base: ffmpeg_next::Rational::new(1, 48000),
                     sample_rate: 48000,
                     channels: 2,
+                    channel_layout: dyl_core::ChannelLayout::Unspecified,
                     format: dyl_ffmpeg::SampleFormat::F32,
                     samples: vec![0.0; 1024 * 2],
                 }))
@@ -600,7 +633,7 @@ mod tests {
     fn audio_throttle_prevents_buffer_accumulation() {
         let (pipeline, _rx) = pipeline_with_events();
         let (pkt_tx, pkt_rx) = bounded::<Stamped<Packet>>(64);
-        let (frame_tx, frame_rx) = bounded::<Stamped<AudioFrame>>(64);
+        let (frame_tx, frame_rx) = bounded::<Stamped<AudioData>>(64);
 
         for i in 0..32 {
             pkt_tx
@@ -622,7 +655,13 @@ mod tests {
 
         let p = pipeline.clone();
         let handle = std::thread::spawn(move || {
-            audio_decode_loop(p, Box::new(FastAudioDecoder::new()), pkt_rx, frame_tx)
+            audio_decode_loop(
+                p,
+                Box::new(FastAudioDecoder::new()),
+                pkt_rx,
+                frame_tx,
+                AudioOutputMode::Pcm,
+            )
         });
 
         std::thread::sleep(Duration::from_millis(300));

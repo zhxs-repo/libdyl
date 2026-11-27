@@ -3,7 +3,7 @@ use std::time::Instant;
 use crate::hwaccel::{self, HwDeviceV2, HwPlan, Policy};
 use crate::orientation::Orientation;
 use crate::types::*;
-use dyl_core::{DylError, Result};
+use dyl_core::{ChannelLayout, DylError, Result};
 use ffmpeg_next::codec::packet::Ref;
 
 /// VideoDecoder trait — 视频解码器抽象
@@ -1094,6 +1094,8 @@ pub struct FfmpegAudioDecoder {
     sample_format: SampleFormat,
     sample_rate: u32,
     channels: u32,
+    /// 解码器上下文的声道布局；帧没带时用它兜底
+    channel_layout: ChannelLayout,
     /// Packet 时间基 — 由首个有效 Packet.time_base 同步到 avctx.pkt_timebase
     pkt_timebase: ffmpeg_next::Rational,
 }
@@ -1105,12 +1107,16 @@ impl FfmpegAudioDecoder {
             sample_format: SampleFormat::Unknown,
             sample_rate: 0,
             channels: 0,
+            channel_layout: ChannelLayout::Unspecified,
             pkt_timebase: ffmpeg_next::Rational::new(0, 1),
         }
     }
 
     /// 从 CodecContext 创建已配置的解码器
     pub fn from_stream_context(ctx: ffmpeg_next::codec::Context) -> Result<Self> {
+        // 真实布局只在 FFmpeg 上下文里；转成自有类型后再也不让 AVChannelLayout
+        // 越过 crate 边界。
+        let channel_layout = unsafe { crate::channel_layout::from_av(&(*ctx.as_ptr()).ch_layout) };
         let audio = ctx
             .decoder()
             .audio()
@@ -1120,10 +1126,11 @@ impl FfmpegAudioDecoder {
         let sf = SampleFormat::from(audio.format());
         let pkt_timebase = audio.packet_time_base();
         tracing::info!(
-            "FfmpegAudioDecoder from_stream_context: {}Hz {}ch {:?}, pkt_timebase={}",
+            "FfmpegAudioDecoder from_stream_context: {}Hz {}ch {:?}, layout={:?}, pkt_timebase={}",
             rate,
             ch,
             sf,
+            channel_layout,
             pkt_timebase
         );
         Ok(Self {
@@ -1131,6 +1138,7 @@ impl FfmpegAudioDecoder {
             sample_format: sf,
             sample_rate: rate,
             channels: ch,
+            channel_layout,
             pkt_timebase,
         })
     }
@@ -1199,12 +1207,22 @@ impl AudioDecoder for FfmpegAudioDecoder {
                     r => r,
                 };
                 let time_base = Self::frame_timebase(sample_rate, self.pkt_timebase);
+                let frame_layout =
+                    unsafe { crate::channel_layout::from_av(&(*frame.as_ptr()).ch_layout) };
+                // AAC 等帧常不填 ch_layout，此时用解码器上下文的布局，
+                // 两者都没有才让下游按声道数推断。
+                let channel_layout = if frame_layout.is_specified() {
+                    frame_layout
+                } else {
+                    self.channel_layout.clone()
+                };
                 let samples = extract_audio_samples(&frame, channels);
                 Ok(Some(AudioFrame {
                     pts,
                     time_base,
                     sample_rate,
                     channels: channels as u32,
+                    channel_layout,
                     format: self.sample_format,
                     samples,
                 }))

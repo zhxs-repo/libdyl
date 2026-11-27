@@ -3,6 +3,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dyl_audio::AudioOutput;
+use dyl_core::AudioOutputMode;
+use dyl_ffmpeg::AudioData;
 use dyl_render::OutputSlot;
 
 use crate::avsync::VideoSyncDecision;
@@ -70,6 +72,18 @@ fn is_pre_roll_frame(pts: f64, target: f64) -> bool {
 ///
 /// 跨过目标边界的帧保留 —— 切掉它会丢掉目标处的采样，-21ms 的偏差
 /// 比静音破音更可接受。
+fn is_pre_roll_audio_data(data: &AudioData, target: f64) -> bool {
+    match data {
+        AudioData::Pcm(frame) => is_pre_roll_audio(frame, target),
+        AudioData::Compressed(frame) => {
+            let Some(pts) = frame.pts_secs() else {
+                return false;
+            };
+            target > 0.0 && pts + frame.duration_secs().unwrap_or(0.0) <= target + 0.001
+        }
+    }
+}
+
 fn is_pre_roll_audio(frame: &dyl_ffmpeg::AudioFrame, target: f64) -> bool {
     if target <= 0.0 {
         return false;
@@ -313,10 +327,11 @@ const FIRST_FRAME_ALIGN_TIMEOUT: Duration = Duration::from_millis(1500);
 pub fn audio_output_loop(
     pipeline: Arc<Pipeline>,
     mut audio_output: Box<dyn AudioOutput>,
-    audio_frame_rx: crossbeam_channel::Receiver<Stamped<dyl_ffmpeg::AudioFrame>>,
+    audio_frame_rx: crossbeam_channel::Receiver<Stamped<AudioData>>,
     has_video: bool,
+    mode: AudioOutputMode,
 ) -> dyl_core::Result<()> {
-    tracing::info!("audio_output_loop started");
+    tracing::info!("audio_output_loop started (mode={:?})", mode);
 
     let mut device_paused = false;
     let mut align_start: Option<Instant> = None;
@@ -328,7 +343,7 @@ pub fn audio_output_loop(
         clock.set_generation(last_seek_gen);
     }
     // 设备一时装不下的那一帧留在这里，下一轮重试
-    let mut pending: Option<dyl_ffmpeg::AudioFrame> = None;
+    let mut pending: Option<AudioData> = None;
     // 音频流读完（发送端关闭）后等设备把缓冲排空，见循环末尾
     let mut stream_eof = false;
     let mut drain_deadline: Option<std::time::Instant> = None;
@@ -436,33 +451,45 @@ pub fn audio_output_loop(
             }
         }
 
-        if let Some(frame) = &pending {
+        if let Some(data) = &pending {
             // seek 后解码器从关键帧重解，先吐一段目标之前的采样：不丢就会
             // 先响一小段本该跳过、而且主时钟地板会拒绝它的声音
-            if is_pre_roll_audio(frame, pipeline.seek_target_secs()) {
+            if is_pre_roll_audio_data(data, pipeline.seek_target_secs()) {
                 pending = None;
                 continue;
             }
-            if !audio_output.accepts(frame) {
-                // 看门狗：设备不收采样时主时钟也不会走，画面就此静止。
-                // 但只有"正在播放却没人消费"才是故障，见 `device_stall`
-                if !stall_reported {
-                    if let Some(age) = clock.as_ref().and_then(|c| c.observe()).map(|o| o.age) {
-                        if let Some(stalled) =
-                            device_stall(age, playing_since, OUTPUT_STALL_TIMEOUT)
-                        {
-                            stall_reported = true;
-                            pipeline.report_stall("audio output device", stalled);
+            match data {
+                AudioData::Pcm(frame) => {
+                    if !audio_output.accepts(frame) {
+                        // 看门狗：设备不收采样时主时钟也不会走，画面就此静止。
+                        // 但只有"正在播放却没人消费"才是故障，见 `device_stall`
+                        if !stall_reported {
+                            if let Some(age) =
+                                clock.as_ref().and_then(|c| c.observe()).map(|o| o.age)
+                            {
+                                if let Some(stalled) =
+                                    device_stall(age, playing_since, OUTPUT_STALL_TIMEOUT)
+                                {
+                                    stall_reported = true;
+                                    pipeline.report_stall("audio output device", stalled);
+                                }
+                            }
                         }
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                        continue;
+                    }
+                    // 读取当前音量并应用（静音时增益为 0，主时钟照常推进）
+                    audio_output.set_volume(pipeline.effective_volume());
+                    if let Err(e) = audio_output.write(frame) {
+                        tracing::warn!("audio_output write error: {}", e);
                     }
                 }
-                std::thread::sleep(std::time::Duration::from_millis(5));
-                continue;
-            }
-            // 读取当前音量并应用（静音时增益为 0，主时钟照常推进）
-            audio_output.set_volume(pipeline.effective_volume());
-            if let Err(e) = audio_output.write(frame) {
-                tracing::warn!("audio_output write error: {}", e);
+                AudioData::Compressed(frame) => {
+                    // 直通：不混音、不重采样、不应用音量，比特流原样送给接收端。
+                    if let Err(e) = audio_output.write_compressed(frame) {
+                        tracing::warn!("audio_output passthrough error: {}", e);
+                    }
+                }
             }
             pending = None;
             stall_reported = false;
@@ -556,6 +583,7 @@ mod tests {
             time_base: dyl_ffmpeg::time_base(1, sample_rate as i32),
             sample_rate,
             channels,
+            channel_layout: dyl_core::ChannelLayout::Unspecified,
             format: dyl_ffmpeg::SampleFormat::F32,
             samples: vec![0.0; (frame_secs * sample_rate as f64 * channels as f64) as usize],
         }

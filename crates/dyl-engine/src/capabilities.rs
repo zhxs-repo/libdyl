@@ -20,9 +20,12 @@ use dyl_core::contract::{
     AbiVersion, Capabilities, Limits, PresentationCapabilities, SCHEMA_VERSION,
 };
 
-/// `select_track` 是否可用。**只覆盖音轨与文本字幕轨**：
-/// `kind: video` 在 `engine::validate_command` 里同步返回 `not_supported`（规范 2.3 把它
-/// 记为暂缺项，理由清单就是待办工作项），客户端不得据此摆出视频轨菜单。
+/// `select_track` 是否可用：音轨、文本/位图字幕轨与视频轨都可切。
+///
+/// 视频轨与另外两类走同一条「带显式 TrackSelection 重开管线 + 位置钉」路径。
+/// 分辨率或像素格式变化时渲染器在下一帧上传时按帧的 display_width/height
+/// 重建纹理与 OverlayArea；Surface 属于宿主窗口，不因视频分辨率变化而 resize。
+/// 索引是否真实存在仍由加载后的 `media.tracks` 决定（异步 `invalid_argument`）。
 pub const TRACK_SWITCHING: bool = true;
 
 /// `load_file` 与 `surface_attach` 无先后要求：没有 Surface 时视频帧丢弃、音频与时钟继续

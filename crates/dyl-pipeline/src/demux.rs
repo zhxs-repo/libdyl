@@ -353,6 +353,7 @@ mod tests {
             fps: 25.0,
             sample_rate: 0,
             channels: 0,
+            audio_channel_layout: dyl_core::ChannelLayout::Unspecified,
             sample_format: SampleFormat::Unknown,
             tracks: vec![],
             subtitle_script: None,

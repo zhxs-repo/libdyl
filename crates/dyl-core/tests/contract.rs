@@ -618,6 +618,7 @@ fn media_types_round_trip_through_serde() {
             codec: "aac".into(),
             channels: 2,
             sample_rate: 48_000,
+            mode: None,
         }),
         tracks: vec![
             TrackInfo {

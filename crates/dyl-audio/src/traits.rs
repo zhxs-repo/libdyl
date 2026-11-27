@@ -9,18 +9,25 @@
 use std::sync::atomic::AtomicU32;
 use std::sync::Arc;
 
-use dyl_core::{DylError, Result};
+use dyl_core::{AudioFormat, DylError, Result};
 
 use crate::clock::AudioClock;
-use dyl_ffmpeg::AudioFrame;
+use dyl_ffmpeg::{AudioFrame, CompressedAudioFrame};
 
 /// AudioOutput trait — 音频输出抽象
 pub trait AudioOutput: Send {
-    /// 初始化音频输出
-    fn init(&mut self, sample_rate: u32, channels: u32) -> Result<()>;
+    /// 初始化音频输出（采样率、声道数、真实声道布局）
+    fn init(&mut self, format: &AudioFormat) -> Result<()>;
 
-    /// 写入音频
+    /// 写入 PCM 音频
     fn write(&mut self, frame: &AudioFrame) -> Result<()>;
+
+    /// 写入压缩音频（bitstream 直通）。默认拒绝：PCM 后端不应被误用。
+    fn write_compressed(&mut self, _frame: &CompressedAudioFrame) -> Result<()> {
+        Err(DylError::NotSupported(
+            "compressed audio passthrough not supported by this output".into(),
+        ))
+    }
 
     /// 设置音量（0.0 ~ 1.0）
     fn set_volume(&mut self, volume: f32);

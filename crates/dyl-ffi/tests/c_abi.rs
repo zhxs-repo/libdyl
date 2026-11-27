@@ -275,26 +275,26 @@ fn keyframe_seek_is_accepted_and_fails_asynchronously_in_idle() {
 }
 
 #[test]
-fn select_track_video_is_rejected_synchronously_and_other_kinds_need_media() {
+fn select_track_all_kinds_need_media_and_are_accepted_synchronously() {
     let handle = TestHandle::new();
 
-    let rejected = handle.command(r#"{"schema":1,"op":"select_track","kind":"video","index":0}"#);
-    assert_eq!(
-        rejected, -9,
-        "视频轨切换不在声明的能力范围内，必须在同步阶段 not_supported"
-    );
-    assert!(handle.poll().is_none(), "同步拒绝不得产生任何事件");
-
-    // 音轨/字幕轨的索引属于加载后才知晓的动态状态，同步阶段只能受理
-    let id = handle
-        .command(r#"{"schema":1,"request_id":12,"op":"select_track","kind":"audio","index":0}"#);
-    assert_eq!(id, 12);
-    let event = wait_completed(&handle, 12);
-    let data = completion(&event).expect("command_completed");
-    assert_eq!(data["op"], "select_track");
-    assert_eq!(data["status"], "error");
-    assert_eq!(data["error"]["code"], "invalid_state");
-    assert_eq!(data["error"]["code_num"], -2);
+    // 视频/音频/字幕轨的索引都是加载后才知晓的动态状态，同步阶段一律受理；
+    // 没有媒体时异步报 invalid_state。视频轨不再同步 not_supported。
+    for (kind, request_id) in [("video", 11), ("audio", 12), ("subtitle", 13)] {
+        let command = format!(
+            r#"{{"schema":1,"request_id":{request_id},"op":"select_track","kind":"{kind}","index":0}}"#
+        );
+        assert_eq!(handle.command(&command), request_id, "{kind} 应同步受理");
+        let event = wait_completed(&handle, request_id);
+        let data = completion(&event).expect("command_completed");
+        assert_eq!(data["op"], "select_track");
+        assert_eq!(data["status"], "error");
+        assert_eq!(data["error"]["code"], "invalid_state");
+        assert_eq!(
+            data["error"]["code_num"], -2,
+            "{kind} 无媒体时应报 invalid_state"
+        );
+    }
 }
 
 /// `protocols` 是静态能力：不在表里的 scheme 必须在同步阶段拒绝，

@@ -102,7 +102,7 @@ pub struct FeatureCapabilities {
     /// 内嵌 ASS/SSA 轨是否走自建样式路径（对话行解析 + 容器脚本头样式表）。
     /// 仍然只代表 ASS 子集：`\t`/`\blur`/`\k` 与行内 `\r` 换样式不在其中。
     pub embedded_ass_styling: bool,
-    /// 是否提供 `select_track`。只覆盖音轨与字幕轨：视频轨切换未实现。
+    /// 是否提供 `select_track`，覆盖音轨、字幕轨与视频轨。
     pub track_switching: bool,
     /// 是否实测过硬件解码。为 `false` 时 `auto` 不尝试硬件、按软解执行
     /// （命令仍被接受；快照 `decode.mode` 报 `auto`，`backend` 报 `software`），

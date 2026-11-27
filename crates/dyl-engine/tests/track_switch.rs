@@ -155,7 +155,116 @@ fn load_and_play(
 }
 
 #[test]
-fn video_track_switch_is_rejected_synchronously() {
+fn video_switch_updates_geometry_and_never_moves_the_position_back() {
+    let asset = asset_path();
+    if skip_if_absent(&asset) {
+        return;
+    }
+    let (mut engine, rx) = Engine::new().expect("engine must start");
+    let before_position = load_and_play(&mut engine, &rx, asset.as_ref().unwrap());
+
+    let before = engine.snapshot();
+    let before_media = file(&before.media).clone();
+    let video_before = before_media.video.as_ref().expect("video").clone();
+    assert_eq!((video_before.width, video_before.height), (640, 360));
+    assert_eq!(selected(&before_media, TrackKind::Video), vec![0]);
+    // 第二条视频轨是 320x180，在资产最后一条（音频/字幕索引保持不变）
+    let second_video = before_media
+        .tracks
+        .iter()
+        .find(|t| t.kind == TrackKind::Video && t.index != 0)
+        .expect("asset must contain a second, smaller video track")
+        .index;
+
+    engine
+        .command(CommandEnvelope::with_request_id(
+            50,
+            Command::SelectTrack {
+                kind: TrackKind::Video,
+                index: second_video,
+            },
+        ))
+        .expect("video track switching is accepted");
+
+    let mut reloaded: Option<MediaInfo> = None;
+    let mut saw_loading = 0;
+    let mut landed = None;
+    let (status, events) = drain_until_completed(&rx, 50);
+    for event in &events {
+        match event {
+            Event::StateChanged(changed) => match changed.to {
+                PlayerState::Loading => saw_loading += 1,
+                PlayerState::Playing | PlayerState::Paused => {
+                    landed = Some((changed.from, changed.to, changed.reason))
+                }
+                other => panic!("unexpected landing state {other:?}"),
+            },
+            Event::FileLoaded(loaded) => reloaded = Some(loaded.media.clone()),
+            Event::SeekCompleted(_) => panic!("位置恢复是内部 seek，不得对外发 seek_completed"),
+            _ => {}
+        }
+    }
+    // drain_until_completed 见到目标 command_completed 就返回（不计入 events），
+    // 所以这里 status=Ok 本身就证明只发了一条；期间没有 SeekCompleted 也已被上面守住
+    assert_eq!(status, CommandStatus::Ok);
+    assert_eq!(saw_loading, 1, "换轨恰好经过一次 loading");
+    let after = reloaded.expect("switch re-issues file_loaded");
+    let (from, to, reason) = landed.expect("switch lands back on the running state");
+    assert_eq!(from, PlayerState::Loading);
+    assert_eq!(to, PlayerState::Playing);
+    assert_eq!(reason, StateChangeReason::Restart);
+
+    // 分辨率必须跟着新轨变：几何、字幕/弹幕坐标都靠它
+    let video_after = after.video.as_ref().expect("video after switch");
+    assert_eq!(
+        (video_after.width, video_after.height),
+        (320, 180),
+        "切到小分辨率视频轨后，快照必须上报新尺寸"
+    );
+    assert_eq!(selected(&after, TrackKind::Video), vec![second_video]);
+    // 未被要求切换的轨必须原样保留
+    assert_eq!(
+        selected(&after, TrackKind::Audio),
+        selected(&before_media, TrackKind::Audio)
+    );
+    assert_eq!(
+        selected(&after, TrackKind::Subtitle),
+        selected(&before_media, TrackKind::Subtitle)
+    );
+    // 音频流身份不变；mode 是运行时探测出来的输出模式，切换视频轨时可能从
+    // None（加载事件）变成 Some("pcm")（首次快照），不属于轨道身份。
+    let audio_id = |a: Option<&dyl_core::contract::AudioStreamInfo>| {
+        a.map(|a| (a.codec.clone(), a.channels, a.sample_rate))
+    };
+    assert_eq!(
+        audio_id(after.audio.as_ref()),
+        audio_id(before_media.audio.as_ref())
+    );
+    assert_eq!(after.tracks.len(), before_media.tracks.len());
+
+    // 位置钉：从 before_position 附近恢复并继续前进，不回到 0
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let snapshot = engine.snapshot();
+        assert_ne!(
+            snapshot.state,
+            PlayerState::Error,
+            "{:?}",
+            snapshot.last_error
+        );
+        if snapshot.position_ms >= before_position {
+            break;
+        }
+        let left = deadline
+            .checked_duration_since(Instant::now())
+            .expect("position did not recover after video switch");
+        std::thread::sleep(left.min(Duration::from_millis(50)));
+    }
+    engine.destroy();
+}
+
+#[test]
+fn reselecting_the_current_video_track_is_idempotent() {
     let asset = asset_path();
     if skip_if_absent(&asset) {
         return;
@@ -164,18 +273,21 @@ fn video_track_switch_is_rejected_synchronously() {
     load_and_play(&mut engine, &rx, asset.as_ref().unwrap());
     flush(&rx);
 
-    let error = engine
+    engine
         .command(CommandEnvelope::with_request_id(
-            50,
+            56,
             Command::SelectTrack {
                 kind: TrackKind::Video,
                 index: 0,
             },
         ))
-        .expect_err("video switching is not a declared capability");
-    assert_eq!(error.code, dyl_core::contract::ErrorCode::NotSupported);
-    assert!(error.message.contains("video"), "{error}");
-    assert_no_switch_trace(&rx, 50);
+        .expect("reselecting the current video track is accepted");
+    let (status, events) = drain_until_completed(&rx, 56);
+    assert_eq!(status, CommandStatus::Ok);
+    assert!(
+        !events.iter().any(|e| matches!(e, Event::FileLoaded(_))),
+        "幂等切换不得重发 file_loaded"
+    );
     assert_eq!(engine.snapshot().state, PlayerState::Playing);
     engine.destroy();
 }
@@ -207,6 +319,7 @@ fn unknown_track_index_is_rejected_asynchronously_without_loading() {
             .any(|event| matches!(event, Event::StateChanged(changed) if changed.to == PlayerState::Loading)),
         "被拒绝的切轨不能把状态推进 loading"
     );
+    assert_no_switch_trace(&rx, 51);
     assert_eq!(engine.snapshot().state, PlayerState::Playing);
     engine.destroy();
 }

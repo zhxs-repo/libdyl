@@ -13,70 +13,16 @@
 //! 跨帧状态的多相 sinc 重采样器，最后过一级软限幅。下混必然抬高峰值
 //! （5.1 三个满幅声道折到一个喇叭上是 2.41），没有限幅就是硬削波。
 //!
-//! 声道布局按声道数推断（见 [`default_layout`]），与 FFmpeg 的
-//! `av_channel_layout_default` 同序。`AudioFrame` 目前不带 `AVChannelLayout`，
-//! 对 5.1/7.1 这类标准布局这个推断完全等价；真遇到奇异布局（例如只有
-//! FC+LFE 的 2ch）要等 `AudioFrame` 携带真实布局后才能区分。
+//! 声道布局来自 `AudioFrame.channel_layout`（容器/解码器的真实 `AVChannelLayout`，
+//! 已转成 `dyl_core::ChannelLayout`）。只有布局确实未知时才按声道数推断，
+//! 与 FFmpeg 的 `av_channel_layout_default` 同序。这样 5.1(side)、5.1(back)
+//! 与奇异布局不再被当成同一种「6 声道」。
 
+use dyl_core::ChannelLayout;
 use dyl_ffmpeg::AudioFrame;
 
-/// 扬声器身份。顺序与 FFmpeg 的 `AVChannel` 一致，便于和容器元数据对照。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Speaker {
-    FrontLeft,
-    FrontRight,
-    FrontCenter,
-    Lfe,
-    BackLeft,
-    BackRight,
-    BackCenter,
-    SideLeft,
-    SideRight,
-}
-
-/// 按声道数推断默认布局（等价于 `av_channel_layout_default`）。
-///
-/// 超过 8 声道返回 `None`：那种布局没有公认的默认值，调用方退回按位置的
-/// 逐声道对应，而不是猜。
-pub fn default_layout(channels: usize) -> Option<&'static [Speaker]> {
-    use Speaker::*;
-    const MONO: &[Speaker] = &[FrontCenter];
-    const STEREO: &[Speaker] = &[FrontLeft, FrontRight];
-    const TWO_ONE: &[Speaker] = &[FrontLeft, FrontRight, Lfe];
-    const QUAD: &[Speaker] = &[FrontLeft, FrontRight, BackLeft, BackRight];
-    const FIVE_ZERO: &[Speaker] = &[FrontLeft, FrontRight, FrontCenter, BackLeft, BackRight];
-    const FIVE_ONE: &[Speaker] = &[FrontLeft, FrontRight, FrontCenter, Lfe, BackLeft, BackRight];
-    const SIX_ONE: &[Speaker] = &[
-        FrontLeft,
-        FrontRight,
-        FrontCenter,
-        Lfe,
-        BackCenter,
-        SideLeft,
-        SideRight,
-    ];
-    const SEVEN_ONE: &[Speaker] = &[
-        FrontLeft,
-        FrontRight,
-        FrontCenter,
-        Lfe,
-        BackLeft,
-        BackRight,
-        SideLeft,
-        SideRight,
-    ];
-    match channels {
-        1 => Some(MONO),
-        2 => Some(STEREO),
-        3 => Some(TWO_ONE),
-        4 => Some(QUAD),
-        5 => Some(FIVE_ZERO),
-        6 => Some(FIVE_ONE),
-        7 => Some(SIX_ONE),
-        8 => Some(SEVEN_ONE),
-        _ => None,
-    }
-}
+pub use dyl_core::audio::default_speakers as default_layout;
+pub use dyl_core::Speaker;
 
 /// −3 dB：ITU-R BS.775 对中置、环绕折入前左/前右的标准系数。
 const M3DB: f32 = std::f32::consts::FRAC_1_SQRT_2;
@@ -97,6 +43,9 @@ fn fold_weight(dst: Speaker, src: Speaker) -> f32 {
         (FrontLeft, FrontCenter) | (FrontRight, FrontCenter) => M3DB,
         (FrontLeft, BackLeft) | (FrontLeft, SideLeft) => M3DB,
         (FrontRight, BackRight) | (FrontRight, SideRight) => M3DB,
+        // 5.1(side) 上混到 7.1、或反向下混时，侧/后环绕互相折入而不是丢弃。
+        (BackLeft, SideLeft) | (SideLeft, BackLeft) => M3DB,
+        (BackRight, SideRight) | (SideRight, BackRight) => M3DB,
         (FrontLeft, BackCenter) | (FrontRight, BackCenter) => M3DB,
         _ => 0.0,
     }
@@ -111,7 +60,7 @@ fn mono_weight(src: Speaker) -> f32 {
         FrontLeft | FrontRight => 0.5,
         BackLeft | BackRight | SideLeft | SideRight => 0.354,
         BackCenter => 0.5,
-        Lfe => 0.0,
+        Lfe | Other => 0.0,
     }
 }
 
@@ -141,21 +90,41 @@ pub struct ChannelMix {
 }
 
 impl ChannelMix {
+    /// 按声道数推断布局（兼容调用方；新代码应使用 [`ChannelMix::with_layouts`]）。
     pub fn new(in_ch: usize, out_ch: usize) -> Self {
+        Self::with_layouts(
+            in_ch,
+            out_ch,
+            ChannelLayout::Unspecified,
+            ChannelLayout::Unspecified,
+        )
+    }
+
+    /// 用真实布局建矩阵。
+    ///
+    /// 设备端布局通常未声明；此时若声道数相同，仍按位置一一对应，避免
+    /// 5.1(side) 源被误当成 5.1(back) 设备而增添无意义的 ±3 dB 折入。
+    pub fn with_layouts(
+        in_ch: usize,
+        out_ch: usize,
+        src_layout: ChannelLayout,
+        dst_layout: ChannelLayout,
+    ) -> Self {
         let in_ch = in_ch.max(1);
         let out_ch = out_ch.max(1);
         let mut coeffs = vec![0.0f32; out_ch * in_ch];
         let mut identity = in_ch == out_ch;
 
-        let src = default_layout(in_ch);
-        let dst = default_layout(out_ch);
-        if in_ch == out_ch {
-            // 声道数相同即视为同一布局：位置一一对应，不做任何系数运算。
-            // 这条捷径避免「5.0 源接 5.1 设备」被当成下混再上混。
+        let src = src_layout.speakers(in_ch);
+        let dst = dst_layout.speakers(out_ch);
+        let dst_unspecified = !dst_layout.is_specified();
+        let same_positions = src.as_deref() == dst.as_deref() && src.is_some();
+        if in_ch == out_ch && (same_positions || dst_unspecified) {
+            // 声道数相同且目标没有声明更精确的位置：位置一一对应，不做系数运算。
             for c in 0..out_ch {
                 coeffs[c * in_ch + c] = 1.0;
             }
-        } else if let (Some(src), Some(dst)) = (src, dst) {
+        } else if let (Some(src), Some(dst)) = (src.as_deref(), dst.as_deref()) {
             let mono_src = in_ch == 1;
             let mono_dst = out_ch == 1;
             for (o, dst_sp) in dst.iter().enumerate() {
@@ -172,7 +141,7 @@ impl ChannelMix {
             }
             identity = false;
         } else {
-            // 未知布局（>8 声道）：按位置一一对应，缺的补静音。绝不取模回绕。
+            // 未知布局：按位置一一对应，缺的补静音。绝不取模回绕。
             for c in 0..out_ch.min(in_ch) {
                 coeffs[c * in_ch + c] = 1.0;
             }
@@ -521,9 +490,26 @@ pub struct AudioConverter {
 
 impl AudioConverter {
     pub fn new(src_rate: u32, src_ch: u32, dst_rate: u32, dst_ch: u32) -> Self {
+        Self::with_layout(
+            src_rate,
+            src_ch,
+            dst_rate,
+            dst_ch,
+            ChannelLayout::Unspecified,
+        )
+    }
+
+    /// 用解码帧的真实声道布局建转换器；设备布局未知时按声道数推断。
+    pub fn with_layout(
+        src_rate: u32,
+        src_ch: u32,
+        dst_rate: u32,
+        dst_ch: u32,
+        src_layout: ChannelLayout,
+    ) -> Self {
         let src_ch = src_ch.max(1) as usize;
         let dst_ch = dst_ch.max(1) as usize;
-        let mix = ChannelMix::new(src_ch, dst_ch);
+        let mix = ChannelMix::with_layouts(src_ch, dst_ch, src_layout, ChannelLayout::Unspecified);
         let limit = mix.worst_case_gain() > 1.0 + 1e-6;
         Self {
             src_rate,
@@ -643,6 +629,7 @@ mod tests {
             time_base: dyl_ffmpeg::time_base(1, rate as i32),
             sample_rate: rate,
             channels,
+            channel_layout: ChannelLayout::Unspecified,
             format: dyl_ffmpeg::SampleFormat::F32,
             samples,
         }
@@ -718,6 +705,74 @@ mod tests {
         assert!(mix.is_identity(), "声道数相同不应触发混音");
         let mix = ChannelMix::new(2, 2);
         assert!(mix.is_identity());
+    }
+
+    fn five_one(surround: [Speaker; 2]) -> ChannelLayout {
+        ChannelLayout::custom([
+            Speaker::FrontLeft,
+            Speaker::FrontRight,
+            Speaker::FrontCenter,
+            Speaker::Lfe,
+            surround[0],
+            surround[1],
+        ])
+    }
+
+    /// 5.1(side) 与 5.1(back) 上混到 7.1 时必须落在不同的喇叭上。
+    /// 旧实现只看声道数，两个布局会被当成同一种 6 声道。
+    #[test]
+    fn five_one_side_and_back_map_to_different_speakers() {
+        let side = ChannelMix::with_layouts(
+            6,
+            8,
+            five_one([Speaker::SideLeft, Speaker::SideRight]),
+            ChannelLayout::Unspecified,
+        );
+        let back = ChannelMix::with_layouts(
+            6,
+            8,
+            five_one([Speaker::BackLeft, Speaker::BackRight]),
+            ChannelLayout::Unspecified,
+        );
+        // 目标 7.1 顺序：FL FR FC LFE BL BR SL SR
+        assert_eq!(side.row(4)[4], M3DB, "侧环绕折入后环绕应衰减");
+        assert_eq!(side.row(6)[4], 1.0, "侧环绕直达侧环绕");
+        assert_eq!(back.row(4)[4], 1.0, "后环绕直达后环绕");
+        assert_eq!(back.row(6)[4], M3DB, "后环绕折入侧环绕应衰减");
+    }
+
+    /// 真实 7.1 布局要按容器给的顺序展开，不能只用 default_layout(8) 猜。
+    #[test]
+    fn explicit_seven_one_layout_is_respected() {
+        let layout = ChannelLayout::custom([
+            Speaker::FrontLeft,
+            Speaker::FrontRight,
+            Speaker::FrontCenter,
+            Speaker::Lfe,
+            Speaker::BackLeft,
+            Speaker::BackRight,
+            Speaker::SideLeft,
+            Speaker::SideRight,
+        ]);
+        let mix = ChannelMix::with_layouts(8, 2, layout, ChannelLayout::Unspecified);
+        assert_eq!(mix.row(0)[4], M3DB);
+        assert_eq!(mix.row(0)[6], M3DB);
+        assert_eq!(mix.row(1)[5], M3DB);
+        assert_eq!(mix.row(1)[7], M3DB);
+    }
+
+    /// 布局未知时退回按声道数推断，且不能因为多出一个字段就改变既有结果。
+    #[test]
+    fn unknown_layout_falls_back_to_default_matrix() {
+        let mix =
+            ChannelMix::with_layouts(6, 2, ChannelLayout::Unknown(6), ChannelLayout::Unspecified);
+        assert_eq!(mix.row(0), &[1.0, 0.0, M3DB, 0.0, M3DB, 0.0]);
+        assert_eq!(mix.row(1), &[0.0, 1.0, M3DB, 0.0, 0.0, M3DB]);
+        assert_eq!(
+            ChannelMix::with_layouts(6, 2, ChannelLayout::Unspecified, ChannelLayout::Unspecified)
+                .row(0),
+            mix.row(0)
+        );
     }
 
     /// 未知布局（>8 声道）按位置对应，缺的补静音。

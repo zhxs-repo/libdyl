@@ -9,7 +9,11 @@ pub mod cpal_output;
 #[cfg(target_os = "android")]
 pub mod aaudio_output;
 
+#[cfg(target_os = "windows")]
+pub mod wasapi_passthrough;
+
 pub use clock::{AudioClock, AudioClockObservation};
+use dyl_core::PassthroughCodec;
 pub use null_output::NullAudioOutput;
 pub use resample::{AudioConverter, ChannelMix, Speaker};
 pub use traits::AudioOutput;
@@ -19,6 +23,28 @@ pub use cpal_output::CpalOutput;
 
 #[cfg(target_os = "android")]
 pub use aaudio_output::AaudioOutput;
+
+#[cfg(target_os = "windows")]
+pub use wasapi_passthrough::{passthrough_supported, WasapiPassthroughOutput};
+
+/// 非 Windows 构建没有 IEC 61937 后端；上层据此回退 PCM 并告警。
+#[cfg(not(target_os = "windows"))]
+pub fn passthrough_supported(_codec: PassthroughCodec) -> bool {
+    false
+}
+
+/// 探测通过后创建直通输出；不应在探测失败时调用。
+pub fn create_passthrough_output(codec: PassthroughCodec) -> Box<dyn AudioOutput> {
+    #[cfg(target_os = "windows")]
+    {
+        Box::new(WasapiPassthroughOutput::new(codec))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        tracing::warn!("passthrough unavailable on this platform, using NullAudioOutput");
+        Box::new(NullAudioOutput::new())
+    }
+}
 
 /// 根据平台选择默认音频输出
 ///

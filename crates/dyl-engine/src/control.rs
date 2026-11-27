@@ -580,7 +580,10 @@ impl ControlState {
 
         let mut selection = current_selection(self.media.as_ref());
         match kind {
-            TrackKind::Video => unreachable!("validate rejects the video kind synchronously"),
+            // 视频轨与音轨走同一条重开路径：分辨率/像素格式的变化由渲染器在
+            // 下一帧上传时按帧的 display_width/height 重建纹理与 OverlayArea，
+            // Surface 属于宿主窗口，不因视频分辨率变化而自动 resize
+            TrackKind::Video => selection.video = Some(index as usize),
             TrackKind::Audio => selection.audio = Some(index as usize),
             TrackKind::Subtitle => selection.subtitle = Some(index as usize),
         }
@@ -1450,6 +1453,13 @@ impl ControlState {
         };
         let surface = self.shared.surface.lock().snapshot();
         let stats = self.shared.output.stats();
+        // 直通探测可能回退 PCM，快照必须报实际模式而不是请求模式。
+        let mut media = self.media.clone();
+        if let Some(pipeline) = &self.pipeline {
+            if let Some(audio) = media.as_mut().and_then(|m| m.audio.as_mut()) {
+                audio.mode = Some(pipeline.audio_mode().as_str().to_string());
+            }
+        }
         let (backend, device) = match self
             .pipeline
             .as_ref()
@@ -1483,7 +1493,7 @@ impl ControlState {
                 device,
             },
             source: self.source.clone(),
-            media: self.media.clone(),
+            media,
             subtitle: SubtitleSnapshot {
                 loaded: self.subtitle_loaded,
                 visible: self.subtitle_visible,

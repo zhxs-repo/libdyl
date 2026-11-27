@@ -15,7 +15,7 @@ use dyl_core::contract::{
     Command, CommandEnvelope, CommandOp, DanmakuSnapshot, DecodeBackend, DecodeMode,
     DecodeSnapshot, ErrorCode, Event, EventEnvelope, PlayerState, Snapshot, StatsSnapshot,
     SubtitleSnapshot, SurfaceAttached, SurfaceDescriptor, SurfaceDetached, SurfaceResized,
-    SurfaceStatus, SyncConfig, TrackKind, Upscaler, SCHEMA_VERSION,
+    SurfaceStatus, SyncConfig, Upscaler, SCHEMA_VERSION,
 };
 use dyl_ffmpeg::GpuDeviceHandle;
 use dyl_pipeline::{Pipeline, PipelineEventMsg};
@@ -635,12 +635,6 @@ fn validate(command: &Command) -> Result<(), EngineError> {
                 Ok(())
             }
         }
-        // 换视频轨要连带动分辨率、像素格式、Surface 尺寸与 `OverlayArea`，当前构建
-        // 没有声明这个能力，按 `seek` 模式的先例在同步阶段拒绝
-        Command::SelectTrack { kind, .. } if *kind == TrackKind::Video => Err(EngineError::new(
-            ErrorCode::NotSupported,
-            "select_track kind video is not implemented",
-        )),
         // `auto` 在任何平台都被接受：它的语义是"硬解优先，不支持就软解"。
         // 未实测平台（`features.hw_decode=false`）由 load.rs 直接映射成软解策略，
         // 快照照常报告请求值 `auto` 与实际后端 `software`

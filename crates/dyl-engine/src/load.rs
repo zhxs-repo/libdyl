@@ -252,6 +252,8 @@ fn build_media(info: &dyl_ffmpeg::MediaInfo) -> MediaInfo {
             codec: audio_codec_name(info.audio_codec_id).to_string(),
             channels: info.channels,
             sample_rate: info.sample_rate,
+            // 实际模式由活管线在 publish_snapshot 时按设备探测结果填写
+            mode: None,
         }),
         tracks: info.tracks.iter().map(contract_track).collect(),
     }

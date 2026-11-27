@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 生成多轨验收素材：1 视频 + 2 音轨 + 2 文本字幕轨（Matroska）
+# 生成多轨验收素材：2 视频 + 2 音轨 + 2 文本字幕轨（Matroska）
 #
 # 产物不入库，只用于 select_track 的真实文件回归：
 #   bash scripts/make_multitrack_asset.sh [源文件] [输出文件]
@@ -58,7 +58,7 @@ SRT track one
 SRT track two
 SRT
 
-echo "==> ${SRC} -> ${OUT} (1 video + 2 audio + 2 text subtitle)"
+echo "==> ${SRC} -> ${OUT} (2 video + 2 audio + 2 text subtitle)"
 # 第二条音轨先单独转码：`-af` 与 `-c` 的流选择器会同时命中多条音轨，
 # 「一条 copy 一条重编码」写在同一条命令里要么互相覆盖，要么把 filter 加到 copy 上
 ffmpeg -hide_banner -loglevel warning -y \
@@ -66,16 +66,25 @@ ffmpeg -hide_banner -loglevel warning -y \
   -af "aformat=sample_fmts=s16:sample_rates=44100:channel_layouts=mono" \
   -c:a flac "$WORK/second_audio.flac"
 
+# 第二条视频轨用半分辨率：切轨后 media.video 的宽高必须跟着变，
+# 渲染器也要按新帧的显示尺寸重建纹理与 OverlayArea。先转码再封装，
+# 一条命令里同时 `-c copy` 与重编码两条视频轨会互相覆盖。
+ffmpeg -hide_banner -loglevel warning -y \
+  -i "$SRC" -map 0:v:0 -vf "scale=320:180" \
+  -c:v libx264 -pix_fmt yuv420p -g 30 "$WORK/second_video.mp4"
+
 ffmpeg -hide_banner -loglevel warning -y \
   -i "$SRC" -i "$WORK/second_audio.flac" \
-  -i "$WORK/track_ass.ass" -i "$WORK/track_srt.srt" \
-  -map 0:v:0 -map 0:a:0 -map 1:0 -map 2:0 -map 3:0 \
+  -i "$WORK/track_ass.ass" -i "$WORK/track_srt.srt" -i "$WORK/second_video.mp4" \
+  -map 0:v:0 -map 0:a:0 -map 1:0 -map 2:0 -map 3:0 -map 4:v:0 \
   -c copy \
-  -metadata:s:v:0 language=eng -metadata:s:v:0 title="video" \
+  -metadata:s:v:0 language=eng -metadata:s:v:0 title="video 640x360" \
+  -metadata:s:v:1 language=jpn -metadata:s:v:1 title="video 320x180" \
   -metadata:s:a:0 language=eng -metadata:s:a:0 title="original" \
   -metadata:s:a:1 language=jpn -metadata:s:a:1 title="commentary" \
   -metadata:s:s:0 language=eng -metadata:s:s:0 title="ass" \
   -metadata:s:s:1 language=spa -metadata:s:s:1 title="srt" \
+  -disposition:v:0 default -disposition:v:1 0 \
   -disposition:a:0 default -disposition:a:1 0 \
   -disposition:s:0 default -disposition:s:1 0 \
   "$OUT"

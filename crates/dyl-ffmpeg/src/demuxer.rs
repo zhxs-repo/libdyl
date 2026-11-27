@@ -243,6 +243,7 @@ impl FfmpegDemuxer {
         let mut subtitle_codec_id = None;
         let mut sample_rate = 0u32;
         let mut channels = 0u32;
+        let mut audio_channel_layout = dyl_core::ChannelLayout::Unspecified;
         let mut sample_format = SampleFormat::Unknown;
         let mut subtitle_script: Option<Vec<u8>> = None;
         let mut subtitle_width = 0u32;
@@ -314,6 +315,8 @@ impl FfmpegDemuxer {
                         let codecpar = (*stream.as_ptr()).codecpar;
                         sample_rate = (*codecpar).sample_rate as u32;
                         channels = (*codecpar).ch_layout.nb_channels as u32;
+                        audio_channel_layout =
+                            crate::channel_layout::from_av(&(*codecpar).ch_layout);
                         let av_fmt: ffmpeg_next::ffi::AVSampleFormat =
                             std::mem::transmute((*codecpar).format);
                         sample_format =
@@ -398,6 +401,7 @@ impl FfmpegDemuxer {
             fps,
             sample_rate,
             channels,
+            audio_channel_layout,
             sample_format,
             tracks,
             subtitle_script,

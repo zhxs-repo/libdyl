@@ -1,3 +1,4 @@
+use dyl_core::{ChannelLayout, PassthroughCodec};
 use serde::{Deserialize, Serialize};
 
 use crate::orientation::Orientation;
@@ -167,6 +168,28 @@ pub enum AudioCodecId {
     PcmS24Le,
     PcmF32Le,
     Unknown,
+}
+
+impl AudioCodecId {
+    /// 本内核能封成 IEC 61937 的编码；TrueHD/AAC/FLAC 等仍走 PCM。
+    pub fn passthrough_codec(self) -> Option<PassthroughCodec> {
+        match self {
+            Self::Ac3 => Some(PassthroughCodec::Ac3),
+            Self::Eac3 => Some(PassthroughCodec::Eac3),
+            Self::Dts => Some(PassthroughCodec::Dts),
+            _ => None,
+        }
+    }
+}
+
+impl From<PassthroughCodec> for AudioCodecId {
+    fn from(value: PassthroughCodec) -> Self {
+        match value {
+            PassthroughCodec::Ac3 => Self::Ac3,
+            PassthroughCodec::Eac3 => Self::Eac3,
+            PassthroughCodec::Dts => Self::Dts,
+        }
+    }
 }
 
 impl From<ffmpeg_next::codec::Id> for AudioCodecId {
@@ -519,10 +542,48 @@ pub struct AudioFrame {
     pub sample_rate: u32,
     /// 声道数
     pub channels: u32,
+    /// 容器/解码器声明的声道布局；`Unspecified` 表示只能按声道数推断
+    pub channel_layout: ChannelLayout,
     /// 采样格式
     pub format: SampleFormat,
     /// 交错采样数据（f32）
     pub samples: Vec<f32>,
+}
+
+/// 准备送往 bitstream 直通输出的压缩音频帧。
+///
+/// 它携带容器给的时间戳与时长；IEC 61937 封帧在输出侧完成，
+/// 这里不依赖任何平台格式。
+#[derive(Debug, Clone)]
+pub struct CompressedAudioFrame {
+    pub pts: Option<i64>,
+    pub time_base: ffmpeg_next::Rational,
+    /// 本包对应的媒体时长（`time_base` 单位）
+    pub duration: Option<i64>,
+    pub sample_rate: u32,
+    pub codec: AudioCodecId,
+    pub data: Vec<u8>,
+}
+
+impl CompressedAudioFrame {
+    pub fn pts_secs(&self) -> Option<f64> {
+        self.pts.map(|pts| {
+            pts as f64 * self.time_base.numerator() as f64 / self.time_base.denominator() as f64
+        })
+    }
+
+    pub fn duration_secs(&self) -> Option<f64> {
+        self.duration.map(|d| {
+            d as f64 * self.time_base.numerator() as f64 / self.time_base.denominator() as f64
+        })
+    }
+}
+
+/// 音频输出线程的统一载荷：PCM 帧或压缩帧（直通）。
+#[derive(Debug, Clone)]
+pub enum AudioData {
+    Pcm(AudioFrame),
+    Compressed(CompressedAudioFrame),
 }
 
 /// 压缩数据包
@@ -692,6 +753,8 @@ pub struct MediaInfo {
     pub fps: f64,
     pub sample_rate: u32,
     pub channels: u32,
+    /// 所选音频流的声道布局（供输出初始化时建立混音矩阵）
+    pub audio_channel_layout: ChannelLayout,
     pub sample_format: SampleFormat,
     /// 容器里全部视频/音频/字幕轨道（含未选中的），索引顺序与容器一致
     pub tracks: Vec<StreamTrack>,
@@ -1006,6 +1069,7 @@ mod tests {
             time_base: ffmpeg_next::Rational::new(1, 44100),
             sample_rate: 44100,
             channels: 2,
+            channel_layout: ChannelLayout::Unspecified,
             format: SampleFormat::F32,
             samples: vec![0.0; 1024],
         };

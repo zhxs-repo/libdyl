@@ -8,7 +8,12 @@
 //! 5. reinit 失败时 needs_reinit flag 保持 true
 
 use dyl_audio::{AudioOutput, CpalOutput};
+use dyl_core::{AudioFormat, ChannelLayout};
 use dyl_ffmpeg::{time_base, AudioFrame, SampleFormat};
+
+fn format() -> AudioFormat {
+    AudioFormat::new(48000, 2, ChannelLayout::Unspecified)
+}
 
 #[test]
 fn reinit_clears_needs_reinit_flag() {
@@ -16,7 +21,7 @@ fn reinit_clears_needs_reinit_flag() {
     assert!(!output.needs_reinit(), "新创建的 output 不应需要 reinit");
 
     // init 需要真实设备，CI 环境可能没有
-    if output.init(48000, 2).is_err() {
+    if output.init(&format()).is_err() {
         eprintln!("跳过：无音频设备");
         return;
     }
@@ -39,7 +44,7 @@ fn reinit_clears_needs_reinit_flag() {
 #[test]
 fn reinit_clears_buffer_and_advances_clock_epoch() {
     let mut output = CpalOutput::new();
-    if output.init(48000, 2).is_err() {
+    if output.init(&format()).is_err() {
         eprintln!("跳过：无音频设备");
         return;
     }
@@ -52,6 +57,7 @@ fn reinit_clears_buffer_and_advances_clock_epoch() {
         time_base: time_base(1, 48000),
         sample_rate: 48000,
         channels: 2,
+        channel_layout: ChannelLayout::Unspecified,
         format: SampleFormat::F32,
         samples: vec![0.0f32; 960], // 10ms @48kHz stereo
     };

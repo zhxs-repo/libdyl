@@ -7,7 +7,7 @@ use crate::resample::AudioConverter;
 use crate::traits::AudioOutput;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::SampleFormat;
-use dyl_core::{DylError, Result};
+use dyl_core::{AudioFormat, ChannelLayout, DylError, Result};
 use dyl_ffmpeg::AudioFrame;
 use parking_lot::Mutex;
 
@@ -32,9 +32,10 @@ pub struct CpalOutput {
     scratch: Vec<f32>,
     /// 设备变化标志：cpal error callback 设置，audio_output_loop 检测并调用 reinit
     needs_reinit: Arc<AtomicBool>,
-    /// 源采样率/声道数：reinit 时用它们重新初始化
+    /// 源格式：reinit 时用它们重新初始化，布局不能丢
     src_sample_rate: u32,
     src_channels: u32,
+    src_layout: ChannelLayout,
 }
 
 /// Ring buffer 容量上限：约 1 秒的立体声 48kHz 采样
@@ -59,6 +60,7 @@ impl CpalOutput {
             needs_reinit: Arc::new(AtomicBool::new(false)),
             src_sample_rate: 0,
             src_channels: 0,
+            src_layout: ChannelLayout::Unspecified,
         }
     }
 
@@ -94,9 +96,18 @@ impl Default for CpalOutput {
 }
 
 impl AudioOutput for CpalOutput {
-    fn init(&mut self, sample_rate: u32, channels: u32) -> Result<()> {
+    fn init(&mut self, format: &AudioFormat) -> Result<()> {
+        let AudioFormat {
+            sample_rate,
+            channels,
+            channel_layout,
+            ..
+        } = format;
+        let sample_rate = *sample_rate;
+        let channels = *channels;
         self.src_sample_rate = sample_rate;
         self.src_channels = channels;
+        self.src_layout = channel_layout.clone();
 
         let host = cpal::default_host();
         let device = host
@@ -113,9 +124,10 @@ impl AudioOutput for CpalOutput {
         let device_format = supported_config.sample_format();
 
         tracing::info!(
-            "CpalOutput::init: source={}Hz {}ch, device={}Hz {}ch {:?}, device_name={}",
+            "CpalOutput::init: source={}Hz {}ch layout={:?}, device={}Hz {}ch {:?}, device_name={}",
             sample_rate,
             channels,
+            channel_layout,
             device_sample_rate,
             device_channels,
             device_format,
@@ -127,11 +139,12 @@ impl AudioOutput for CpalOutput {
 
         self.device_channels = device_channels.max(1) as usize;
         // 重采样与声道映射都交给转换器：设备侧只关心"设备格式的采样"
-        self.converter = AudioConverter::new(
+        self.converter = AudioConverter::with_layout(
             sample_rate,
             channels,
             device_sample_rate,
             self.device_channels as u32,
+            channel_layout.clone(),
         );
         self.clock.set_rate(device_sample_rate);
 
@@ -314,7 +327,12 @@ impl AudioOutput for CpalOutput {
         }
         self.buffer.lock().clear();
         self.clock.reset();
-        match self.init(self.src_sample_rate, self.src_channels) {
+        let format = AudioFormat::new(
+            self.src_sample_rate,
+            self.src_channels,
+            self.src_layout.clone(),
+        );
+        match self.init(&format) {
             Ok(()) => {
                 self.needs_reinit.store(false, Ordering::Release);
                 Ok(())
@@ -371,6 +389,7 @@ mod tests {
             time_base: dyl_ffmpeg::time_base(1, 1000),
             sample_rate: 1000,
             channels: 1,
+            channel_layout: ChannelLayout::Unspecified,
             format: dyl_ffmpeg::SampleFormat::F32,
             samples,
         }

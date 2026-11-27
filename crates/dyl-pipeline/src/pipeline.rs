@@ -4,10 +4,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crossbeam_channel::{bounded, Sender};
-use dyl_audio::{create_default_output, AudioOutput, NullAudioOutput};
+use dyl_audio::{
+    create_default_output, create_passthrough_output, passthrough_supported, AudioOutput,
+    NullAudioOutput,
+};
 use dyl_core::contract::ErrorCode;
-use dyl_core::{AudioInfo, VideoInfo};
-use dyl_ffmpeg::{AudioDecoder, Demuxer, FfmpegAudioDecoder, FfmpegVideoDecoder, VideoDecoder};
+use dyl_core::{AudioInfo, AudioOutputMode, VideoInfo};
+use dyl_ffmpeg::{
+    AudioData, AudioDecoder, Demuxer, FfmpegAudioDecoder, FfmpegVideoDecoder, VideoDecoder,
+};
 use dyl_render::OutputSlot;
 use dyl_subtitle::SubtitleEngine;
 use parking_lot::Mutex;
@@ -87,6 +92,8 @@ pub struct Pipeline {
     pub speed: Arc<AtomicU32>,
     /// 变速序号：每次 set_speed +1，音频输出据此 flush 掉按旧速率重采样的缓冲
     pub speed_generation: Arc<AtomicU64>,
+    /// 本次会话实际启用的音频输出模式（探测后写入，供引擎快照上报）
+    audio_mode: Arc<Mutex<AudioOutputMode>>,
     pub event_tx: Sender<PipelineEventMsg>,
     /// 本次播放会话标识：引擎据此丢弃重载后迟到的旧管线事件
     pub session: u64,
@@ -138,6 +145,7 @@ impl Pipeline {
             muted: Arc::new(AtomicBool::new(false)),
             speed: Arc::new(AtomicU32::new(1000)),
             speed_generation: Arc::new(AtomicU64::new(0)),
+            audio_mode: Arc::new(Mutex::new(AudioOutputMode::Pcm)),
             event_tx,
             session,
             trace_id,
@@ -168,6 +176,11 @@ impl Pipeline {
     /// 解码后端变化（运行中回退软解）时更新
     pub fn set_decode_device(&self, device: Option<String>) {
         *self.decode_device.lock() = device;
+    }
+
+    /// 本次会话实际启用的音频输出模式（直通设备探测后可能回退 PCM）
+    pub fn audio_mode(&self) -> AudioOutputMode {
+        *self.audio_mode.lock()
     }
 
     /// v2 零拷贝路径是否当前生效
@@ -383,7 +396,7 @@ impl Pipeline {
         let (video_pkt_tx, video_pkt_rx) = bounded::<Stamped<dyl_ffmpeg::Packet>>(512);
         let (audio_pkt_tx, audio_pkt_rx) = bounded::<Stamped<dyl_ffmpeg::Packet>>(1024);
         let (video_frame_tx, video_frame_rx) = bounded::<Stamped<Arc<dyl_ffmpeg::VideoFrame>>>(32);
-        let (audio_frame_tx, audio_frame_rx) = bounded::<Stamped<dyl_ffmpeg::AudioFrame>>(64);
+        let (audio_frame_tx, audio_frame_rx) = bounded::<Stamped<AudioData>>(64);
 
         // 字幕 packet channel（仅在有内嵌字幕时创建）
         let (subtitle_pkt_tx, subtitle_pkt_rx) = if has_subtitle {
@@ -413,6 +426,7 @@ impl Pipeline {
             muted: self.muted.clone(),
             speed: self.speed.clone(),
             speed_generation: self.speed_generation.clone(),
+            audio_mode: self.audio_mode.clone(),
             event_tx: self.event_tx.clone(),
             session: self.session,
             trace_id: self.trace_id,
@@ -480,6 +494,74 @@ impl Pipeline {
             self.thread_handles.lock().push(h);
         }
 
+        // 输出模式：只在设备真的接受 IEC 61937 子格式时才走直通；
+        // 否则必须明确告警并回退 PCM，不能静默把压缩流交给 PCM 后端。
+        // 必须在启动解码线程之前完成探测与 init —— 直通时解码线程会旁路。
+        let (rate, channels) = match audio_info.as_ref() {
+            Some(ai) => (ai.sample_rate, ai.channels),
+            None => (info.sample_rate, info.channels),
+        };
+        let supported_codec = info
+            .audio_codec_id
+            .and_then(|codec| codec.passthrough_codec())
+            .filter(|codec| passthrough_supported(*codec));
+        let (audio_mode, mut audio_output): (AudioOutputMode, Box<dyn AudioOutput>) =
+            match supported_codec {
+                Some(codec) => {
+                    let mut out = create_passthrough_output(codec);
+                    let format = dyl_core::AudioFormat::with_mode(
+                        rate,
+                        channels,
+                        info.audio_channel_layout.clone(),
+                        AudioOutputMode::Passthrough(codec),
+                    );
+                    match out.init(&format) {
+                        Ok(()) => (AudioOutputMode::Passthrough(codec), out),
+                        Err(e) => {
+                            tracing::warn!(
+                                "{} passthrough init failed ({e}); falling back to PCM",
+                                codec.as_str()
+                            );
+                            let mut pcm = create_default_output();
+                            let pcm_format = dyl_core::AudioFormat::new(
+                                rate,
+                                channels,
+                                info.audio_channel_layout.clone(),
+                            );
+                            let out: Box<dyn AudioOutput> = if let Err(e) = pcm.init(&pcm_format) {
+                                tracing::warn!("audio init failed ({e}); using NullAudioOutput");
+                                Box::new(NullAudioOutput::new())
+                            } else {
+                                pcm
+                            };
+                            (AudioOutputMode::Pcm, out)
+                        }
+                    }
+                }
+                None => {
+                    if let Some(codec) = info.audio_codec_id.and_then(|c| c.passthrough_codec()) {
+                        tracing::warn!(
+                            "{} passthrough unsupported on this device; falling back to PCM",
+                            codec.as_str()
+                        );
+                    }
+                    let mut out = create_default_output();
+                    let format = dyl_core::AudioFormat::new(
+                        rate,
+                        channels,
+                        info.audio_channel_layout.clone(),
+                    );
+                    let out: Box<dyn AudioOutput> = if let Err(e) = out.init(&format) {
+                        tracing::warn!("audio init failed ({e}); using NullAudioOutput");
+                        Box::new(NullAudioOutput::new())
+                    } else {
+                        out
+                    };
+                    (AudioOutputMode::Pcm, out)
+                }
+            };
+        *self.audio_mode.lock() = audio_mode;
+
         // 3. Audio decode 线程
         if audio_codec_ctx.is_some() || audio_info.is_some() {
             let audio_decoder: Box<dyn AudioDecoder> = if let Some(ctx) = audio_codec_ctx {
@@ -493,7 +575,13 @@ impl Pipeline {
                 .name(format!("dyl-adecode-{}", self.trace_id))
                 .spawn(move || {
                     Self::run_thread(|| {
-                        audio_decode_loop(p, audio_decoder, audio_pkt_rx, audio_frame_tx)
+                        audio_decode_loop(
+                            p,
+                            audio_decoder,
+                            audio_pkt_rx,
+                            audio_frame_tx,
+                            audio_mode,
+                        )
                     })
                     .unwrap_or_else(|e| reporter.report_failure("audio decode thread", &e));
                 })
@@ -520,20 +608,10 @@ impl Pipeline {
 
         // 5. Audio output 线程
         {
-            tracing::info!("Pipeline::start: creating audio output...");
-            let mut audio_output: Box<dyn AudioOutput> = create_default_output();
-            if let Some(ref ai) = audio_info {
-                if let Err(e) = audio_output.init(ai.sample_rate, ai.channels) {
-                    tracing::warn!("audio init failed ({e}); falling back to NullAudioOutput (headless / no device)");
-                    audio_output = Box::new(NullAudioOutput::new());
-                }
-            } else if info.sample_rate > 0 {
-                if let Err(e) = audio_output.init(info.sample_rate, info.channels) {
-                    tracing::warn!("audio init failed ({e}); falling back to NullAudioOutput (headless / no device)");
-                    audio_output = Box::new(NullAudioOutput::new());
-                }
-            }
-            tracing::info!("Pipeline::start: audio output initialized, spawning thread...");
+            tracing::info!(
+                "Pipeline::start: audio output initialized ({:?}), spawning thread...",
+                audio_mode
+            );
             audio_output.set_speed_arc(self.speed.clone());
             self.avsync.set_audio_clock(audio_output.clock());
             self.avsync.set_speed_arc(self.speed.clone());
@@ -544,7 +622,7 @@ impl Pipeline {
                 .spawn(move || {
                     tracing::info!("audio thread closure entered");
                     Self::run_thread(|| {
-                        audio_output_loop(p, audio_output, audio_frame_rx, has_video)
+                        audio_output_loop(p, audio_output, audio_frame_rx, has_video, audio_mode)
                     })
                     .unwrap_or_else(|e| reporter.report_failure("audio output thread", &e));
                 })
