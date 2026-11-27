@@ -3,9 +3,11 @@
 use crate::ass::{
     parse_ass_colour, split_override_segments, Alignment, AssDocument, AssEvent, AssStyle,
 };
+use crate::text::{self, TextEncoding};
 use crate::types::{
     normalize_whitespace, parse_ass_time, parse_srt_time, strip_ass_tags, SubtitleEvent,
 };
+use std::collections::HashMap;
 
 /// 字幕解析器 trait
 pub trait SubtitleParser: Send {
@@ -30,50 +32,46 @@ impl SrtParser {
     pub fn new() -> Self {
         Self
     }
-}
 
-impl Default for SrtParser {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl SubtitleParser for SrtParser {
-    fn parse(&self, data: &[u8]) -> Vec<SubtitleEvent> {
-        let text = match std::str::from_utf8(data) {
-            Ok(s) => s,
-            Err(_) => return Vec::new(),
-        };
+    /// 从已解码文本解析。换行已由 [`crate::text::decode`] 统一成 `\n`；
+    /// 这里仍按 `\n\n` 分块，额外容忍块间多余空行与缺失的序号行。
+    pub fn parse_str(&self, text: &str) -> Vec<SubtitleEvent> {
         let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
 
         let mut events = Vec::new();
-        let mut blocks = text.split("\n\n").peekable();
-
-        for block in &mut blocks {
-            let lines: Vec<&str> = block.lines().collect();
-            if lines.len() < 3 {
+        for block in text.split("\n\n") {
+            let lines: Vec<&str> = block
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .collect();
+            if lines.len() < 2 {
                 continue;
             }
 
-            // 第 1 行：序号（可忽略）
-            // 第 2 行：时间轴 "HH:MM:SS,mmm --> HH:MM:SS,mmm"
-            let time_line = lines[1];
-            let time_parts: Vec<&str> = time_line.split("-->").collect();
-            if time_parts.len() != 2 {
+            // 序号行可以缺失（部分工具直接以时间轴开头），所以在前两行里找 `-->`。
+            let Some(time_idx) = lines.iter().take(2).position(|line| line.contains("-->")) else {
                 continue;
-            }
+            };
+            let time_line = lines[time_idx];
+            let Some((start_part, rest)) = time_line.split_once("-->") else {
+                continue;
+            };
+            // 结束时间后面可能跟着位置/坐标等 SRT 扩展字段，取第一个 token。
+            let Some(end_part) = rest.split_whitespace().next() else {
+                continue;
+            };
 
-            let start = match parse_srt_time(time_parts[0].trim()) {
+            let start = match parse_srt_time(start_part.trim()) {
                 Some(t) => t,
                 None => continue,
             };
-            let end = match parse_srt_time(time_parts[1].trim()) {
+            let end = match parse_srt_time(end_part) {
                 Some(t) => t,
                 None => continue,
             };
 
-            // 第 3 行及之后：字幕文本（可能多行）
-            let subtitle_text: String = strip_srt_html_tags(&lines[2..].join("\n"));
+            // 时间轴之后的行都是字幕文本（可能多行）。
+            let subtitle_text: String = strip_srt_html_tags(&lines[time_idx + 1..].join("\n"));
             if !subtitle_text.is_empty() {
                 events.push(SubtitleEvent {
                     start_time: start,
@@ -86,6 +84,19 @@ impl SubtitleParser for SrtParser {
 
         tracing::info!("SRT parser: {} events parsed", events.len());
         events
+    }
+}
+
+impl Default for SrtParser {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SubtitleParser for SrtParser {
+    fn parse(&self, data: &[u8]) -> Vec<SubtitleEvent> {
+        let decoded = text::decode(data);
+        self.parse_str(&decoded.text)
     }
 }
 
@@ -287,12 +298,14 @@ impl AssParser {
         Self
     }
 
-    /// 解析完整 ASS 文档：画布分辨率、样式表、事件（含覆盖标签段）
+    /// 解析完整 ASS 文档（字节入口）：先解码再解析。
     pub fn parse_document(&self, data: &[u8]) -> AssDocument {
-        let text = match std::str::from_utf8(data) {
-            Ok(s) => s,
-            Err(_) => return AssDocument::default(),
-        };
+        let decoded = text::decode(data);
+        self.parse_document_str(&decoded.text)
+    }
+
+    /// 解析完整 ASS 文档：画布分辨率、样式表、事件（含覆盖标签段）
+    pub fn parse_document_str(&self, text: &str) -> AssDocument {
         let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
 
         let mut doc = AssDocument::default();
@@ -413,20 +426,290 @@ fn strip_srt_html_tags(text: &str) -> String {
     out
 }
 
-/// `load_subtitle` 认的文件格式（按扩展名，规范 5.2 的 `features.subtitle_formats`）。
+/// WebVTT 字幕解析器（基础子集）。
+///
+/// 只处理最常见的 `WEBVTT` + cue 块：可选 cue id、`HH:MM:SS.mmm` 或 `MM:SS.mmm`
+/// 时间轴、时间轴后的 cue settings 忽略、文本里的 HTML 标签剥离与基础实体反转义。
+/// `NOTE` / `STYLE` / `REGION` 块没有时间轴，自然被跳过。
+pub struct VttParser;
+
+impl VttParser {
+    pub fn new() -> Self {
+        Self
+    }
+
+    pub fn parse_str(&self, text: &str) -> Vec<SubtitleEvent> {
+        let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
+        let mut events = Vec::new();
+
+        for block in text.split("\n\n") {
+            let lines: Vec<&str> = block
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .collect();
+            if lines.is_empty() {
+                continue;
+            }
+            let Some(time_idx) = lines.iter().position(|line| line.contains("-->")) else {
+                continue;
+            };
+            let time_line = lines[time_idx];
+            let Some((start_part, rest)) = time_line.split_once("-->") else {
+                continue;
+            };
+            let Some(end_part) = rest.split_whitespace().next() else {
+                continue;
+            };
+            let (Some(start), Some(end)) =
+                (parse_vtt_time(start_part.trim()), parse_vtt_time(end_part))
+            else {
+                continue;
+            };
+
+            let body = strip_srt_html_tags(&lines[time_idx + 1..].join("\n"));
+            let body = unescape_basic_entities(&body);
+            if !body.is_empty() {
+                events.push(SubtitleEvent {
+                    start_time: start,
+                    end_time: end,
+                    text: body,
+                    style: "Default".to_string(),
+                });
+            }
+        }
+
+        tracing::info!("WebVTT parser: {} events parsed", events.len());
+        events
+    }
+}
+
+impl Default for VttParser {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SubtitleParser for VttParser {
+    fn parse(&self, data: &[u8]) -> Vec<SubtitleEvent> {
+        let decoded = text::decode(data);
+        self.parse_str(&decoded.text)
+    }
+}
+
+/// WebVTT 时间轴：`HH:MM:SS.mmm` 或 `MM:SS.mmm`（小时可省略）。
+fn parse_vtt_time(s: &str) -> Option<f64> {
+    let parts: Vec<&str> = s.split(':').collect();
+    let (hours, minutes, seconds) = match parts.as_slice() {
+        [h, m, sec] => (h.parse::<f64>().ok()?, m.parse::<f64>().ok()?, *sec),
+        [m, sec] => (0.0, m.parse::<f64>().ok()?, *sec),
+        _ => return None,
+    };
+    let seconds: f64 = match seconds.split_once('.') {
+        Some((whole, frac)) => {
+            let whole: f64 = whole.parse().ok()?;
+            // 位数取原始字符串长度：`.050` 是 50ms，不是 500ms。
+            let scale = 10f64.powi(frac.len() as i32);
+            let frac: f64 = frac.parse().ok()?;
+            whole + frac / scale
+        }
+        None => seconds.parse().ok()?,
+    };
+    Some(hours * 3600.0 + minutes * 60.0 + seconds)
+}
+
+/// WebVTT/SRT 文本里的基础 XML 实体。
+///
+/// 不做完整 HTML 解析：字幕里出现的实体就这几个，数值实体按十进制/十六进制还原。
+fn unescape_basic_entities(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find('&') {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + 1..];
+        let Some(end) = after.find(';').filter(|end| *end <= 8) else {
+            out.push('&');
+            rest = after;
+            continue;
+        };
+        let entity = &after[..end];
+        let decoded = match entity {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            "nbsp" => Some('\u{00A0}'),
+            _ => entity
+                .strip_prefix("#x")
+                .or_else(|| entity.strip_prefix("#X"))
+                .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                .or_else(|| entity.strip_prefix('#').and_then(|dec| dec.parse().ok()))
+                .and_then(char::from_u32),
+        };
+        match decoded {
+            Some(ch) => {
+                out.push(ch);
+                rest = &after[end + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// 外挂字幕的文件格式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubtitleFormat {
+    Srt,
+    Ass,
+    Ssa,
+    Vtt,
+}
+
+impl SubtitleFormat {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Srt => "srt",
+            Self::Ass => "ass",
+            Self::Ssa => "ssa",
+            Self::Vtt => "vtt",
+        }
+    }
+
+    pub fn from_extension(ext: &str) -> Option<Self> {
+        match ext.to_ascii_lowercase().as_str() {
+            "srt" => Some(Self::Srt),
+            "ass" => Some(Self::Ass),
+            "ssa" => Some(Self::Ssa),
+            "vtt" | "webvtt" => Some(Self::Vtt),
+            _ => None,
+        }
+    }
+}
+
+/// 按内容判断格式，扩展名只作回退。
+///
+/// 顺序很重要：`WEBVTT` 头与 ASS 段名是强特征；`-->` 放最后，因为 SRT/VTT 都有。
+/// 这样 `.txt` 里的 ASS、无扩展名的 VTT 都能正确走对应解析器。
+pub fn detect_format(text: &str, ext: Option<&str>) -> SubtitleFormat {
+    let trimmed = text.trim_start_matches('\u{FEFF}').trim_start();
+    if trimmed.starts_with("WEBVTT") {
+        return SubtitleFormat::Vtt;
+    }
+
+    let lower = text.to_ascii_lowercase();
+    let looks_ass = lower.contains("[script info]")
+        || (lower.contains("[events]") && lower.contains("dialogue:"));
+    if looks_ass {
+        return match ext.map(str::to_ascii_lowercase).as_deref() {
+            Some("ssa") => SubtitleFormat::Ssa,
+            _ => SubtitleFormat::Ass,
+        };
+    }
+
+    if text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .take(5)
+        .any(|line| line.contains("-->"))
+    {
+        return SubtitleFormat::Srt;
+    }
+
+    ext.and_then(SubtitleFormat::from_extension)
+        .unwrap_or(SubtitleFormat::Srt)
+}
+
+/// 一次解析的完整结果：纯文本事件与 ASS 样式/画布一起返回，加载方不必二次解析。
+#[derive(Debug)]
+pub struct ParsedSubtitleData {
+    pub events: Vec<SubtitleEvent>,
+    pub ass_events: Vec<AssEvent>,
+    pub styles: HashMap<String, AssStyle>,
+    pub play_res: (f32, f32),
+    pub format: SubtitleFormat,
+    pub encoding: TextEncoding,
+}
+
+/// `load_subtitle` 的统一入口：解码 → 嗅探格式 → 解析 → 空结果检查。
+///
+/// 0 条事件不是“成功加载了一个空字幕”，而是输入不可用：文件可能是空的、
+/// 扩展名与内容不符、或用了尚未支持的格式。返回 `InvalidArgument` 让上层
+/// 如实报错，而不是把 `subtitle.loaded` 置真后让用户面对一块空白。
+pub fn parse_subtitle(data: &[u8], ext: Option<&str>) -> dyl_core::Result<ParsedSubtitleData> {
+    let decoded = text::decode(data);
+    let format = detect_format(&decoded.text, ext);
+
+    let mut parsed = ParsedSubtitleData {
+        events: Vec::new(),
+        ass_events: Vec::new(),
+        styles: HashMap::new(),
+        play_res: (0.0, 0.0),
+        format,
+        encoding: decoded.encoding,
+    };
+
+    match format {
+        SubtitleFormat::Srt => {
+            let events = SrtParser::new().parse_str(&decoded.text);
+            parsed.ass_events = events.iter().cloned().map(AssEvent::plain).collect();
+            parsed.events = events;
+        }
+        SubtitleFormat::Vtt => {
+            let events = VttParser::new().parse_str(&decoded.text);
+            parsed.ass_events = events.iter().cloned().map(AssEvent::plain).collect();
+            parsed.events = events;
+        }
+        SubtitleFormat::Ass | SubtitleFormat::Ssa => {
+            let doc = AssParser::new().parse_document_str(&decoded.text);
+            parsed.events = doc.events.iter().map(|e| e.base.clone()).collect();
+            parsed.ass_events = doc.events;
+            parsed.styles = doc.styles;
+            parsed.play_res = (doc.play_res_x, doc.play_res_y);
+        }
+    }
+
+    tracing::info!(
+        "subtitle: format={} encoding={}{} events={} bytes={}",
+        format.label(),
+        decoded.encoding.label(),
+        if decoded.had_errors { " lossy" } else { "" },
+        parsed.events.len(),
+        data.len()
+    );
+
+    if parsed.events.is_empty() && parsed.ass_events.is_empty() {
+        return Err(dyl_core::DylError::InvalidArgument(format!(
+            "subtitle parsed 0 events (format={}, encoding={}{}, bytes={}); \
+             the file may be empty, mislabeled, or an unsupported subtitle format",
+            format.label(),
+            decoded.encoding.label(),
+            if decoded.had_errors { ", lossy" } else { "" },
+            data.len()
+        )));
+    }
+
+    Ok(parsed)
+}
+
+/// `load_subtitle` 认的文件格式（规范 5.2 的 `features.subtitle_formats`）。
 ///
 /// 值写在这里是因为下面这个函数就是实现：新增格式要同时改分支和这张表，
 /// `capabilities` 测试会拿每种格式的样例真正走一遍解析器，缺样例或走不通就红。
 ///
 /// 注意这与 `media.tracks[].codec` 是两套词汇：后者是容器内轨的**编码名**
 /// （`subrip` / `mov_text` / `ass` / `ssa`），由 `dyl-ffmpeg` 声明。
-pub const SUPPORTED_FILE_FORMATS: &[&str] = &["srt", "ass", "ssa"];
+pub const SUPPORTED_FILE_FORMATS: &[&str] = &["srt", "ass", "ssa", "vtt"];
 
-/// 根据文件扩展名选择解析器
+/// 根据文件扩展名选择解析器（内容嗅探走 [`parse_subtitle`]）。
 pub fn parser_for_extension(ext: &str) -> Box<dyn SubtitleParser> {
-    match ext.to_lowercase().as_str() {
-        "srt" => Box::new(SrtParser::new()),
+    match ext.to_ascii_lowercase().as_str() {
         "ass" | "ssa" => Box::new(AssParser::new()),
+        "vtt" | "webvtt" => Box::new(VttParser::new()),
         _ => Box::new(SrtParser::new()),
     }
 }
@@ -663,5 +946,89 @@ Dialogue: 0,0:00:01.00,0:00:05.00,Sparse,,0,0,0,,x
         let events = SrtParser::new().parse(srt.as_bytes());
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].text, "Plain text");
+    }
+
+    #[test]
+    fn crlf_srt_keeps_every_cue() {
+        // 修复前 `split("\n\n")` 在 CRLF 文件上不成立，整个文件被当成一个块，
+        // 只有第一条 cue 能出来（R-04）。
+        let srt = "1\r\n00:00:01,000 --> 00:00:02,000\r\nfirst\r\n\r\n\
+                   2\r\n00:00:03,000 --> 00:00:04,000\r\nsecond\r\n";
+        let events = SrtParser::new().parse(srt.as_bytes());
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].text, "first");
+        assert_eq!(events[1].text, "second");
+    }
+
+    #[test]
+    fn gbk_srt_decodes_end_to_end() {
+        let mut data = Vec::new();
+        data.extend_from_slice(b"1\r\n00:00:01,000 --> 00:00:02,000\r\n");
+        data.extend_from_slice(&[0xC4, 0xE3, 0xBA, 0xC3]); // 你好
+        data.extend_from_slice(b"\r\n\r\n2\r\n00:00:03,000 --> 00:00:04,000\r\n");
+        data.extend_from_slice(&[0xCA, 0xC0, 0xBD, 0xE7]); // 世界
+
+        let parsed = parse_subtitle(&data, Some("srt")).expect("GBK SRT 应能解析");
+        assert_eq!(parsed.encoding, TextEncoding::Gb18030);
+        assert_eq!(parsed.events.len(), 2);
+        assert_eq!(parsed.events[0].text, "你好");
+        assert_eq!(parsed.events[1].text, "世界");
+    }
+
+    #[test]
+    fn srt_without_index_line_is_accepted() {
+        let srt = "00:00:01,000 --> 00:00:02,000\nno index\n";
+        let events = SrtParser::new().parse(srt.as_bytes());
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].text, "no index");
+    }
+
+    #[test]
+    fn content_sniffing_prefers_ass_over_extension() {
+        let ass = "[Script Info]\nPlayResX: 640\nPlayResY: 360\n\n\
+                   [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+                   Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,sniffed\n";
+        let parsed = parse_subtitle(ass.as_bytes(), Some("txt")).expect("应按内容识别 ASS");
+        assert_eq!(parsed.format, SubtitleFormat::Ass);
+        assert_eq!(parsed.events.len(), 1);
+        assert_eq!(parsed.events[0].text, "sniffed");
+    }
+
+    #[test]
+    fn webvtt_parses_cues_settings_and_entities() {
+        let vtt = "WEBVTT\n\nNOTE a comment\n\ncue-1\n\
+                   00:00:01.000 --> 00:00:02.000 line:0\n\
+                   Hello &amp; <i>world</i>\n\n\
+                   00:01.500 --> 00:02.500\nSecond\n";
+        let parsed = parse_subtitle(vtt.as_bytes(), Some("vtt")).expect("VTT 应能解析");
+        assert_eq!(parsed.format, SubtitleFormat::Vtt);
+        assert_eq!(parsed.events.len(), 2);
+        assert_eq!(parsed.events[0].text, "Hello & world");
+        assert_eq!(parsed.events[0].start_time, 1.0);
+        assert_eq!(parsed.events[0].end_time, 2.0);
+        assert_eq!(parsed.events[1].text, "Second");
+        assert_eq!(parsed.events[1].start_time, 1.5);
+    }
+
+    #[test]
+    fn vtt_time_keeps_leading_zero_millis() {
+        assert_eq!(parse_vtt_time("00:00:01.050"), Some(1.05));
+        assert_eq!(parse_vtt_time("00:01.500"), Some(1.5));
+        assert_eq!(parse_vtt_time("01:02:03.004"), Some(3723.004));
+    }
+
+    #[test]
+    fn empty_or_unparseable_input_is_an_error() {
+        for data in [b"".as_slice(), b"not a subtitle at all".as_slice()] {
+            match parse_subtitle(data, Some("srt")) {
+                Err(dyl_core::DylError::InvalidArgument(message)) => {
+                    assert!(
+                        message.contains("0 events"),
+                        "错误消息应说明 0 条：{message}"
+                    );
+                }
+                other => panic!("期望 InvalidArgument，实际 {other:?}"),
+            }
+        }
     }
 }

@@ -22,6 +22,8 @@ linker = "D:\\Devs\\android_sdk\\ndk\\28.2.13676358\\toolchains\\llvm\\prebuilt\
 # ffmpeg-sys-next as FFMPEG_DIR. Keep it pointing at the `arm64` tree; add more
 # ABIs as sibling directories with their own key.
 FFMPEG_DIR_aarch64_linux_android = "D:\\Devs\\github\\dyl-player\\libdyl\\third_party\\ffmpeg-android\\arm64"
+# TLS backend linked into libdyl.so when FFmpeg was built with --enable-mbedtls.
+MBEDTLS_DIR_aarch64_linux_android = "D:/Devs/github/dyl-player/libdyl/third_party/mbedtls-android/arm64"
 
 # bindgen runs on the host but must parse FFmpeg headers in the *target's* ABI
 # context (type sizes differ between Win64 and aarch64-android). The

@@ -159,9 +159,7 @@ impl App {
         }
         let path = path.canonicalize().unwrap_or(path);
         self.ui.path_input = path.display().to_string();
-        self.send(Command::LoadFile {
-            url: path.display().to_string(),
-        });
+        self.send(Command::load_file(path.display().to_string()));
     }
 
     fn queue_or_load_overlay(&mut self, path: PathBuf, subtitle: bool) {

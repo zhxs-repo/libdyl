@@ -588,16 +588,31 @@ impl Drop for Engine {
 
 fn validate(command: &Command) -> Result<(), EngineError> {
     match command {
-        Command::LoadFile { url } if url.trim().is_empty() => Err(EngineError::invalid_argument(
-            "load_file.url must not be empty",
-        )),
+        Command::LoadFile { url, .. } if url.trim().is_empty() => Err(
+            EngineError::invalid_argument("load_file.url must not be empty"),
+        ),
         // 来源协议是静态能力（`capabilities.protocols`），和 seek 模式一样在同步阶段
         // 拒绝：不认识的 scheme / 本构建没有 TLS 时报 not_supported，而不是等到
         // load worker 里被文件存在性预检误报成 file_not_found
-        Command::LoadFile { url } => match dyl_ffmpeg::classify_source(url) {
-            Ok(_) => Ok(()),
-            Err(e) => Err(e.into()),
-        },
+        Command::LoadFile {
+            url,
+            headers,
+            proxy,
+        } => {
+            let kind = dyl_ffmpeg::classify_source(url)?;
+            // 请求头写错是调用方的静态错误：CRLF 注入、非法头名、代理缺端口
+            // 都要在命令返回时就报 invalid_argument，不能拖到网络往返之后
+            let options =
+                dyl_ffmpeg::source::SourceOptions::new(headers.as_ref(), proxy.as_deref())?;
+            // ftp/smb/rtsp 没有统一的请求头语义：收下再默默丢掉，等于让客户端
+            // 以为自己带了鉴权。宁可在这里说清楚。
+            if !options.is_empty() && !kind.accepts_http_options() {
+                return Err(EngineError::invalid_argument(
+                    "load_file.headers/proxy only apply to http(s) sources",
+                ));
+            }
+            Ok(())
+        }
         Command::LoadSubtitle { path } if path.trim().is_empty() => Err(
             EngineError::invalid_argument("load_subtitle.path must not be empty"),
         ),

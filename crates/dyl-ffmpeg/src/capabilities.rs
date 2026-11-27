@@ -39,9 +39,14 @@ pub fn mediacodec_decoder_name(codec: ffmpeg_next::codec::Id) -> Option<&'static
 }
 
 /// 内核接受为 `load_file` **URL** 的协议（ADR-13）。本地路径不是 URL，
-/// 也不经过 scheme 分流，所以 `file` 不在表里：`file://` 这类 URL 会以
-/// “只接受 http(s)” 被拒绝（见 [`crate::source`]），本地文件请直接传路径。
-pub const ACCEPTED_SOURCE_PROTOCOLS: &[&str] = &["http", "https"];
+/// 也不经过 scheme 分流，所以 `file` 不在表里：`file://` 这类 URL 会被拒绝
+/// （见 [`crate::source`]），本地文件请直接传路径。
+///
+/// 这是**产品放行清单**，不是构建事实：最终还得过 [`protocol_supported`]。
+/// `concat:` / `subfile:` / `cache:` 这类能读写本地任意路径的伪协议永不列入。
+pub const ACCEPTED_SOURCE_PROTOCOLS: &[&str] = &[
+    "http", "https", "ftp", "sftp", "smb", "rtsp", "rtmp", "rtmps", "tcp", "udp", "srt",
+];
 
 /// 本构建链接的 FFmpeg 实际编译进来的输入协议。
 ///
@@ -73,16 +78,56 @@ pub fn protocol_available(name: &str) -> bool {
     compiled_input_protocols().iter().any(|p| p == name)
 }
 
-/// `capabilities.protocols` 的值：内核接受的 URL 协议 ∩ 本构建实际编译。
+/// 本构建是否存在同名 demuxer。
+///
+/// `rtsp://` 不是 AVIO 协议：它由 RTSP demuxer 自己接管 socket，所以
+/// `avio_enum_protocols` 里没有 `rtsp`，但 `av_find_input_format("rtsp")` 有。
+/// 只看协议表会把这个常见来源误判成“本构建不支持”。
+pub fn demuxer_available(name: &str) -> bool {
+    let Ok(cname) = std::ffi::CString::new(name) else {
+        return false;
+    };
+    // Safety: 传入的是有效的 NUL 结尾字符串；返回的 AVInputFormat 由 FFmpeg 静态持有
+    !unsafe { ffmpeg_next::ffi::av_find_input_format(cname.as_ptr()) }.is_null()
+}
+
+/// 依赖 TLS 后端的 scheme。
+///
+/// `rtmps`/`https` 的 URLProtocol 在没有 TLS 后端时也会被注册（`rtmpproto.c`
+/// 无条件注册），但握手必然失败；FFmpeg 只会在 `tls_open` 里报错。所以这两个
+/// 名字要额外过一道“本构建真的有 TLS”的检查，否则能力位会说谎。
+const TLS_SCHEMES: &[&str] = &["https", "rtmps"];
+
+/// 由 demuxer 而不是 AVIO 协议接管的 scheme。
+///
+/// `rtsp://` 的 socket 由 RTSP demuxer 自己打开，`avio_enum_protocols` 里没有
+/// `rtsp`。但不能对任意 scheme 都退回 demuxer 查询：FFmpeg 也有一个叫 `srt`
+/// 的**字幕** demuxer（SubRip），那会让能力表凭空多出一个 `srt` 协议。
+const DEMUXER_SCHEMES: &[&str] = &["rtsp"];
+
+/// 本构建能否打开某个 scheme：协议表命中（或已知由 demuxer 接管的 scheme），
+/// 且 TLS 依赖满足。
+pub fn protocol_supported(name: &str) -> bool {
+    if TLS_SCHEMES.contains(&name) && !protocol_available("https") {
+        // 没有 https 协议 ⇒ 构建里没链任何 TLS 后端（Android 静态构建就是这样）
+        return false;
+    }
+    if protocol_available(name) {
+        return true;
+    }
+    DEMUXER_SCHEMES.contains(&name) && demuxer_available(name)
+}
+
+/// `capabilities.protocols` 的值：内核接受的 URL 协议 ∩ 本构建实际支持。
 ///
 /// 顺序跟随 [`ACCEPTED_SOURCE_PROTOCOLS`]。与 codec 清单不同，这个列表**确实**
 /// 是内核的放行依据（[`crate::source::classify`] 按它拒绝 scheme），所以它只应
-/// 陈述本构建真的能打开的 URL 类型：Android 没有 TLS 时 `https` 就不在其中。
+/// 陈述本构建真的能打开的 URL 类型：Android 没有 TLS 时 `https` 就不在其中，
+/// 没编 `libsmbclient` 时 `smb` 也不在其中。
 pub fn source_protocols() -> Vec<String> {
-    let compiled = compiled_input_protocols();
     ACCEPTED_SOURCE_PROTOCOLS
         .iter()
-        .filter(|name| compiled.iter().any(|c| c == *name))
+        .filter(|name| protocol_supported(name))
         .map(|name| (*name).to_string())
         .collect()
 }
@@ -221,15 +266,19 @@ mod tests {
         );
     }
 
-    /// 能力值必须来自编译器事实：声明的每个协议都能在实际清单里找到，
-    /// 且不会出现接受范围之外的名字
+    /// 能力值必须来自编译器事实：声明的每个协议都能在实际清单里找到
+    /// （或属于已知由 demuxer 接管的 scheme），且不会出现接受范围之外的名字
     #[test]
     fn declared_protocols_are_compiled_and_accepted() {
         let compiled = compiled_input_protocols();
         let declared = source_protocols();
         assert!(!declared.is_empty());
         for name in &declared {
-            assert!(compiled.contains(name), "{name} 未编译进 FFmpeg");
+            let by_demuxer = DEMUXER_SCHEMES.contains(&name.as_str()) && demuxer_available(name);
+            assert!(
+                compiled.contains(name) || by_demuxer,
+                "{name} 既不在 AVIO 协议表里，也不是已知的 demuxer scheme"
+            );
             assert!(ACCEPTED_SOURCE_PROTOCOLS.contains(&name.as_str()));
         }
         // https 只在本构建带 TLS 时声明
@@ -237,5 +286,11 @@ mod tests {
             declared.iter().any(|p| p == "https"),
             compiled.iter().any(|p| p == "https")
         );
+        // rtsp 若声明了，就必须真的能找到 demuxer
+        if declared.iter().any(|p| p == "rtsp") {
+            assert!(demuxer_available("rtsp"));
+        }
+        // 字幕 demuxer `srt` 不是网络协议，不能借 demuxer 回退混进能力表
+        assert!(!declared.iter().any(|p| p == "srt") || compiled.iter().any(|p| p == "srt"));
     }
 }

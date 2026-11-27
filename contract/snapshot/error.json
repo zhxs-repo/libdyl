@@ -9,7 +9,7 @@
   "decode": { "mode": "auto", "backend": "software", "device": null },
   "source": "D:\\video.mp4",
   "media": {
-    "video": { "width": 1920, "height": 1080, "codec": "h264", "fps": 23.976 },
+    "video": { "width": 1920, "height": 1080, "codec": "h264", "fps": 23.976, "rotation": 0, "mirror": null },
     "audio": { "codec": "aac", "channels": 2, "sample_rate": 48000 },
     "tracks": [
       { "index": 0, "kind": "video", "codec": "h264", "language": null, "title": null, "default": true, "selected": true },

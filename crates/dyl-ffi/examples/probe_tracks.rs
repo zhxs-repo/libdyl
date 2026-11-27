@@ -107,7 +107,7 @@ fn main() {
     engine.set_host_frame_sink(sink.clone());
 
     let rid = engine
-        .command(CommandEnvelope::new(Command::LoadFile { url: path }))
+        .command(CommandEnvelope::new(Command::load_file(path)))
         .expect("load_file accepted");
     let loaded = wait_completion(&events, rid, Duration::from_secs(30));
     println!("load result: {:?}", loaded);

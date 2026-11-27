@@ -72,6 +72,23 @@ fn main() {
             println!("cargo:rustc-link-lib=static={lib}");
         }
 
+        // mbedTLS: with `--enable-mbedtls` (scripts/build_ffmpeg_android.sh) the
+        // FFmpeg archives reference mbedtls_* symbols but do not bundle the TLS
+        // library, so the final cdylib link needs it. Order matters for static
+        // archives (tls -> x509 -> crypto). Harmless when the prefix is absent
+        // or FFmpeg was built without TLS: unused archives pull in nothing.
+        let mbedtls = mbedtls_dir(&target_env);
+        if let Some(dir) = &mbedtls {
+            println!(
+                "cargo:rustc-link-search=native={}",
+                dir.join("lib").display()
+            );
+            for lib in ["mbedtls", "mbedx509", "mbedcrypto"] {
+                println!("cargo:rustc-link-lib=static={lib}");
+            }
+            println!("cargo:warning=dyl-ffmpeg: mbedTLS = {}", dir.display());
+        }
+
         // Android system libraries FFmpeg pulls in even with
         // --disable-autodetect (libc math + the logcat logger). The NDK sysroot
         // provides all three.
@@ -111,4 +128,23 @@ fn main() {
 
     println!("cargo:rerun-if-env-changed=FFMPEG_PKG_CONFIG_PATH");
     println!("cargo:rerun-if-env-changed=FFMPEG_DIR");
+}
+
+/// mbedTLS 前缀：`MBEDTLS_DIR_<TARGET>` 优先，否则用仓库里脚本的默认安装位置。
+///
+/// 只返回真实存在 `lib/` 的目录；不存在就当作“这次构建没有 TLS”，不做任何链接。
+fn mbedtls_dir(target_env: &str) -> Option<std::path::PathBuf> {
+    let candidates = [
+        std::env::var(format!("MBEDTLS_DIR_{target_env}"))
+            .ok()
+            .map(std::path::PathBuf::from),
+        Some(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../third_party/mbedtls-android/arm64"),
+        ),
+    ];
+    candidates
+        .into_iter()
+        .flatten()
+        .find(|dir| dir.join("lib").is_dir())
 }

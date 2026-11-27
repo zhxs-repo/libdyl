@@ -14,7 +14,7 @@ use crate::ass::{
     AssTags,
 };
 use crate::fonts::{covers, FontLibrary};
-use crate::types::{SubtitleConfig, SubtitleEvent};
+use crate::types::{BitmapCue, SubtitleConfig, SubtitleEvent};
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
 use dyl_render::{Overlay, OverlayArea};
 use parking_lot::Mutex;
@@ -35,6 +35,11 @@ const UNIFORM_SLOT: u64 = 256;
 /// 一条长台词的光栅化位图可达 2000×2000，缓存必须有界，否则长时间播放会一路
 /// 涨到 OOM。超出后按 FIFO 淘汰，本帧仍在用的条目不动。
 const TEXTURE_CACHE_CAPACITY: usize = 192;
+/// 位图字幕纹理缓存容量（张）
+///
+/// 一张 PGS display set 可能含多个 rect，但同时在屏的通常只有一组；8 张足够
+/// 覆盖前后几次切换，又能保证长片不会把整部电影的字幕位图都留在显存里。
+const BITMAP_TEXTURE_CAPACITY: usize = 8;
 
 /// 字幕状态 — 由外部线程写入，渲染线程读取
 pub struct SubtitleState {
@@ -55,6 +60,8 @@ pub struct SubtitleState {
     /// 为 true 时忽略内嵌字幕轨的脚本头与实时追加：`select_track` 换字幕轨会重开
     /// 管线并重新喂内嵌事件，两个来源同时写入会叠着显示两套字幕。
     pub external_source: bool,
+    /// 位图字幕 cue（PGS/VobSub/DVB）；与文本事件互不影响。
+    pub bitmap_cues: Vec<BitmapCue>,
 }
 
 /// 对 `base` 应用 `\t` 动画插值，返回带动画覆盖的 `BlockSpec`
@@ -255,6 +262,11 @@ pub struct SubtitleEngine {
     texture_order: VecDeque<u64>,
     /// 本帧活跃字幕的求值结果（update 写入，render 读取）
     active_items: Vec<RenderItem>,
+    /// 本帧活跃的位图字幕（通常 0 或 1 个 display set）
+    active_bitmap: Option<BitmapCue>,
+    /// 位图纹理缓存（key = cue id）
+    bitmap_cache: HashMap<u64, CachedTexture>,
+    bitmap_order: VecDeque<u64>,
     /// wgpu 渲染管线（惰性初始化）
     render_pipeline: Option<wgpu::RenderPipeline>,
     bind_group_layout: Option<wgpu::BindGroupLayout>,
@@ -282,6 +294,7 @@ impl SubtitleEngine {
                 current_text: String::new(),
                 enabled: true,
                 external_source: false,
+                bitmap_cues: Vec::new(),
             })),
             config,
             subtitle_delay_ms: Arc::new(AtomicI64::new(0)),
@@ -289,6 +302,9 @@ impl SubtitleEngine {
             texture_cache: HashMap::new(),
             texture_order: VecDeque::new(),
             active_items: Vec::new(),
+            active_bitmap: None,
+            bitmap_cache: HashMap::new(),
+            bitmap_order: VecDeque::new(),
             render_pipeline: None,
             bind_group_layout: None,
             sampler: None,
@@ -317,6 +333,25 @@ impl SubtitleEngine {
         self.fonts.prepare_system_fonts();
     }
 
+    /// 装入容器内嵌字体；与系统字体同库，系统缺该 family 时由它命中
+    /// （同名字体仍优先系统版本，避免用字幕组附带的旧版本覆盖用户环境）。
+    pub fn register_embedded_font(&mut self, name: &str, data: Vec<u8>) -> bool {
+        let ok = self.fonts.register_embedded_font(name, data);
+        if ok {
+            // 已光栅化的位图可能用的是回退字体，字体集变了要重排。
+            self.texture_cache.clear();
+            self.texture_order.clear();
+        }
+        ok
+    }
+
+    /// 卸载上一份媒体的内嵌字体。
+    pub fn clear_embedded_fonts(&mut self) {
+        self.fonts.clear_embedded_fonts();
+        self.texture_cache.clear();
+        self.texture_order.clear();
+    }
+
     /// 获取共享状态句柄
     pub fn shared_state(&self) -> Arc<Mutex<SubtitleState>> {
         self.state.clone()
@@ -337,36 +372,30 @@ impl SubtitleEngine {
             .and_then(|e| e.to_str())
             .unwrap_or("srt");
 
+        // 先完整解析到局部变量：0 条事件或编码/格式不匹配时返回错误，
+        // 不破坏已经加载的旧字幕，也不把 `subtitle.loaded` 置真。
+        let parsed = crate::parser::parse_subtitle(&data, Some(ext)).map_err(|e| match e {
+            dyl_core::DylError::InvalidArgument(message) => {
+                dyl_core::DylError::InvalidArgument(format!("{path}: {message}"))
+            }
+            other => other,
+        })?;
+
         let mut state = self.state.lock();
-        if ext.eq_ignore_ascii_case("ass") || ext.eq_ignore_ascii_case("ssa") {
-            let parser = crate::parser::AssParser::new();
-            let doc = parser.parse_document(&data);
-            tracing::info!(
-                "SubtitleEngine: loaded {} ASS events ({} styles, play_res={:.0}x{:.0}) from {}",
-                doc.events.len(),
-                doc.styles.len(),
-                doc.play_res_x,
-                doc.play_res_y,
-                path
-            );
-            state.events = doc.events.iter().map(|e| e.base.clone()).collect();
-            state.ass_events = doc.events;
-            state.styles = doc.styles;
-            state.play_res = (doc.play_res_x, doc.play_res_y);
-        } else {
-            let parser = crate::parser::parser_for_extension(ext);
-            let events = parser.parse(&data);
-            tracing::info!(
-                "SubtitleEngine: loaded {} events from {}",
-                events.len(),
-                path
-            );
-            state.ass_events = events.iter().cloned().map(AssEvent::plain).collect();
-            state.events = events;
-            state.styles = HashMap::new();
-            state.play_res = (0.0, 0.0);
-        }
+        state.events = parsed.events;
+        state.ass_events = parsed.ass_events;
+        state.styles = parsed.styles;
+        state.play_res = parsed.play_res;
+        // 外挂字幕生效后，内嵌位图字幕不应再压在下面。
+        state.bitmap_cues.clear();
         state.external_source = true;
+        tracing::info!(
+            "SubtitleEngine: loaded {} events (format={}, encoding={}) from {}",
+            state.events.len(),
+            parsed.format.label(),
+            parsed.encoding.label(),
+            path
+        );
         Ok(())
     }
 
@@ -402,6 +431,67 @@ impl SubtitleEngine {
             state.events.push(ev.base.clone());
         }
         state.ass_events.extend(events);
+    }
+
+    /// 追加一个 display set 的位图 cue。
+    ///
+    /// 同一个 display set 的多个 rect 必须一次性追加：逐个追加会把同组的第一张
+    /// 当成“上一条”关在同一个起始时刻（零时长）。传进来的 cue 起始时间相同。
+    pub fn append_bitmap_cues(&self, cues: Vec<BitmapCue>) {
+        if cues.is_empty() {
+            return;
+        }
+        let start = cues[0].start;
+        let mut state = self.state.lock();
+        if state.external_source {
+            tracing::debug!("subtitle: 忽略内嵌位图字幕（用户已加载外部字幕文件）");
+            return;
+        }
+        if let Some(last) = state.bitmap_cues.last_mut() {
+            if last.end.is_infinite() && last.start < start {
+                last.end = start;
+            }
+        }
+        state.bitmap_cues.extend(cues);
+        // PGS 一部电影几百个 display set；只保留最近 64 个，旧的已不可能再命中。
+        if state.bitmap_cues.len() > 64 {
+            let drop = state.bitmap_cues.len() - 64;
+            state.bitmap_cues.drain(0..drop);
+        }
+        if let Some(last) = state.bitmap_cues.last() {
+            tracing::info!(
+                "subtitle bitmap: cue {:.3}..{:.3}s rect {}x{} (canvas {}x{})",
+                last.start,
+                last.end,
+                last.width,
+                last.height,
+                last.canvas_width,
+                last.canvas_height
+            );
+        }
+    }
+
+    /// 关闭所有未结束的位图 cue（清屏包 / seek / EOF）。
+    pub fn close_bitmap_cues(&self, at: f64) {
+        let mut state = self.state.lock();
+        for cue in &mut state.bitmap_cues {
+            if cue.end.is_infinite() {
+                cue.end = at;
+            }
+        }
+    }
+
+    /// 清空位图字幕（换文件 / seek 后旧位置不再有效）。
+    pub fn clear_bitmap_cues(&mut self) {
+        self.state.lock().bitmap_cues.clear();
+        self.active_bitmap = None;
+        self.bitmap_cache.clear();
+        self.bitmap_order.clear();
+    }
+
+    /// 当前活跃的位图 cue（诊断/测试用）。
+    pub fn active_bitmap(&self) -> Option<&BitmapCue> {
+        self.active_bitmap.as_ref()
     }
 
     /// 安装容器内封字幕流的脚本头（CodecPrivate 里的 ASS 脚本）
@@ -1037,6 +1127,159 @@ impl SubtitleEngine {
             content_h: line_height * lines.len() as f32,
         })
     }
+
+    /// 画一张位图字幕。复用文本管线（fullscreen quad + 纹理 + alpha uniform），
+    /// 只把 viewport 设成 cue 映射到画面矩形后的矩形。
+    fn render_bitmap_cue(
+        &mut self,
+        cue: &BitmapCue,
+        frame: &dyl_render::OverlayFrame<'_>,
+        encoder: &mut wgpu::CommandEncoder,
+        area: OverlayArea,
+    ) {
+        if cue.width == 0 || cue.height == 0 {
+            return;
+        }
+        if cue.rgba.len() != (cue.width as usize) * (cue.height as usize) * 4 {
+            tracing::warn!(
+                "subtitle bitmap: rgba len {} does not match {}x{}",
+                cue.rgba.len(),
+                cue.width,
+                cue.height
+            );
+            return;
+        }
+        let Some(scissor) = area.scissor() else {
+            return;
+        };
+        let device = frame.device;
+        let queue = frame.queue;
+        let max_dim = device.limits().max_texture_dimension_2d;
+        if cue.width > max_dim || cue.height > max_dim {
+            tracing::warn!(
+                "subtitle bitmap: {}x{} exceeds texture limit {}",
+                cue.width,
+                cue.height,
+                max_dim
+            );
+            return;
+        }
+
+        let (Some(pipeline), Some(bg_layout), Some(sampler), Some(alpha_buffer)) = (
+            self.render_pipeline.clone(),
+            self.bind_group_layout.clone(),
+            self.sampler.clone(),
+            self.alpha_buffer.clone(),
+        ) else {
+            return;
+        };
+
+        let key = cue.id;
+        let mut inserted = false;
+        if let std::collections::hash_map::Entry::Vacant(slot) = self.bitmap_cache.entry(key) {
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("subtitle_bitmap"),
+                size: wgpu::Extent3d {
+                    width: cue.width,
+                    height: cue.height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &cue.rgba,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(cue.width * 4),
+                    rows_per_image: Some(cue.height),
+                },
+                wgpu::Extent3d {
+                    width: cue.width,
+                    height: cue.height,
+                    depth_or_array_layers: 1,
+                },
+            );
+            slot.insert(CachedTexture {
+                texture,
+                width: cue.width,
+                height: cue.height,
+            });
+            inserted = true;
+        }
+        if inserted {
+            self.bitmap_order.push_back(key);
+            while self.bitmap_order.len() > BITMAP_TEXTURE_CAPACITY {
+                if let Some(old) = self.bitmap_order.pop_front() {
+                    self.bitmap_cache.remove(&old);
+                }
+            }
+        }
+
+        let Some(cached) = self.bitmap_cache.get(&key) else {
+            return;
+        };
+        let (x, y, width, height) = bitmap_placement(cue, area);
+
+        // 位图不用 per-item alpha，槽位 0 固定 1.0；文本 pass 是另一个 render pass，
+        // 不会和这里抢槽位。
+        queue.write_buffer(&alpha_buffer, 0, &alpha_slot_bytes(1.0));
+        let view = cached
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("subtitle_bitmap_bg"),
+            layout: &bg_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &alpha_buffer,
+                        offset: 0,
+                        size: NonZeroU64::new(16),
+                    }),
+                },
+            ],
+        });
+
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("subtitle_bitmap_pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: frame.target,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            ..Default::default()
+        });
+        pass.set_pipeline(&pipeline);
+        pass.set_scissor_rect(scissor.0, scissor.1, scissor.2, scissor.3);
+        pass.set_bind_group(0, &bind_group, &[]);
+        pass.set_viewport(x, y, width, height, 0.0, 1.0);
+        pass.draw(0..4, 0..1);
+    }
 }
 
 /// 把一个块的外观折进哈希（文本单独计）
@@ -1219,6 +1462,7 @@ impl Overlay for SubtitleEngine {
         let state = self.state.lock();
         if !state.enabled {
             self.active_items.clear();
+            self.active_bitmap = None;
             return;
         }
 
@@ -1287,7 +1531,16 @@ impl Overlay for SubtitleEngine {
         }
         self.frame_count += 1;
 
+        // 位图 cue 通常一条 display set 覆盖几秒；时间上取最近开始的那条。
+        let active_bitmap = state
+            .bitmap_cues
+            .iter()
+            .rev()
+            .find(|cue| adjusted_pts >= cue.start && adjusted_pts < cue.end)
+            .cloned();
+
         self.active_items = items;
+        self.active_bitmap = active_bitmap;
         drop(state);
         let mut state = self.state.lock();
         state.current_text = new_text;
@@ -1299,13 +1552,21 @@ impl Overlay for SubtitleEngine {
         encoder: &mut wgpu::CommandEncoder,
         area: OverlayArea,
     ) {
-        if self.active_items.is_empty() {
+        if self.active_items.is_empty() && self.active_bitmap.is_none() {
             return;
         }
 
         let device = frame.device;
         let queue = frame.queue;
         self.ensure_pipeline(device, frame.surface_format, frame.gpu_epoch);
+
+        // 位图在文本之前画：同一时刻两者都在时，文本压在位图之上。
+        if let Some(cue) = self.active_bitmap.clone() {
+            self.render_bitmap_cue(&cue, frame, encoder, area);
+        }
+        if self.active_items.is_empty() {
+            return;
+        }
 
         // 单条字幕纹理不能超过这个边长，超了就是 validation 错误（见 rasterize_text）
         let max_dim = device.limits().max_texture_dimension_2d;
@@ -1579,6 +1840,34 @@ pub(crate) fn subtitle_placement(
         _ => ay,
     };
     (x, y, tex_w, tex_h)
+}
+
+/// 位图 cue 的上屏矩形（surface 像素）。
+///
+/// 位图不像文本那样有 PlayRes/字号两套尺度：它只有一个画布坐标系。这里按
+/// contain 把整个画布等比映射进视频画面矩形（与字幕位置映射同一套逻辑），
+/// 再把 cue 的 rect 放进画布坐标 → surface。
+fn bitmap_placement(cue: &BitmapCue, area: OverlayArea) -> (f32, f32, f32, f32) {
+    let (rx, ry, rw, rh) = area.video_rect;
+    let canvas_w = if cue.canvas_width > 0 {
+        cue.canvas_width as f32
+    } else {
+        area.video_width.max(1) as f32
+    };
+    let canvas_h = if cue.canvas_height > 0 {
+        cue.canvas_height as f32
+    } else {
+        area.video_height.max(1) as f32
+    };
+    let scale = (rw / canvas_w).min(rh / canvas_h);
+    let offset_x = rx + (rw - canvas_w * scale) / 2.0;
+    let offset_y = ry + (rh - canvas_h * scale) / 2.0;
+    (
+        offset_x + cue.x as f32 * scale,
+        offset_y + cue.y as f32 * scale,
+        (cue.width as f32 * scale).max(1.0),
+        (cue.height as f32 * scale).max(1.0),
+    )
 }
 
 /// uniform 槽位内容：[alpha, 0, 0, 0]
@@ -1932,6 +2221,42 @@ mod tests {
         }
     }
 
+    /// 位图 cue 的时间轴：open cue 被下一个 display set 关闭，清屏后不再命中。
+    #[test]
+    fn bitmap_cues_follow_display_set_timing() {
+        let mut engine = SubtitleEngine::new(SubtitleConfig::default());
+        let cue = |start: f64, end: f64| {
+            BitmapCue::new(
+                start,
+                end,
+                (100, 100),
+                0,
+                0,
+                10,
+                10,
+                vec![255u8; 10 * 10 * 4],
+            )
+        };
+
+        engine.append_bitmap_cues(vec![cue(1.0, f64::INFINITY)]);
+        engine.update(0.5);
+        assert!(engine.active_bitmap().is_none(), "开始前不应显示");
+
+        engine.update(1.5);
+        assert_eq!(engine.active_bitmap().map(|c| c.start), Some(1.0));
+
+        // 下一条 display set 在 3s：上一条 open cue 应被关在 3s。
+        engine.append_bitmap_cues(vec![cue(3.0, f64::INFINITY)]);
+        engine.update(2.5);
+        assert_eq!(engine.active_bitmap().map(|c| c.start), Some(1.0));
+        engine.update(3.5);
+        assert_eq!(engine.active_bitmap().map(|c| c.start), Some(3.0));
+
+        engine.close_bitmap_cues(4.0);
+        engine.update(4.5);
+        assert!(engine.active_bitmap().is_none(), "清屏后不应再显示");
+    }
+
     fn engine_with_doc(doc: AssDocument) -> SubtitleEngine {
         let engine = SubtitleEngine::new(SubtitleConfig::default());
         {
@@ -2220,7 +2545,9 @@ Dialogue: 0,0:00:01.00,0:00:05.00,Default,,0,0,0,,{\fs48}big{\fs20} small
         std::fs::write(
             &path,
             "[Script Info]\nPlayResX: 640\nPlayResY: 360\n\n\
-             [V4+ Styles]\nFormat: Name, Fontname, Fontsize\nStyle: Default,Arial,30\n",
+             [V4+ Styles]\nFormat: Name, Fontname, Fontsize\nStyle: Default,Arial,30\n\n\
+             [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+             Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,hello\n",
         )
         .unwrap();
 

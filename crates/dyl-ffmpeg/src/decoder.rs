@@ -1,6 +1,7 @@
 use std::time::Instant;
 
 use crate::hwaccel::{self, HwDeviceV2, HwPlan, Policy};
+use crate::orientation::Orientation;
 use crate::types::*;
 use dyl_core::{DylError, Result};
 use ffmpeg_next::codec::packet::Ref;
@@ -211,6 +212,8 @@ pub struct FfmpegVideoDecoder {
     cpu_frame: ffmpeg_next::frame::Video,
     /// 当前输出通路是按哪一路"源格式 + 尺寸"配的；帧上一变就重建
     configured: Option<(ffmpeg_next::format::Pixel, u32, u32)>,
+    /// 流级显示方向；单帧带 display matrix 时以帧为准（见 `frame_orientation`）
+    orientation: Orientation,
     fallback: FallbackWatch,
     /// 已决定回退软解：硬解继续出帧直到下一个关键帧，在那里换解码器从 IDR 重起
     await_key: bool,
@@ -233,6 +236,7 @@ impl FfmpegVideoDecoder {
             mediacodec_sar: None,
             cpu_frame: ffmpeg_next::frame::Video::empty(),
             configured: None,
+            orientation: Orientation::IDENTITY,
             fallback: FallbackWatch::new(None),
             await_key: false,
             fallback_fail_notified: false,
@@ -310,6 +314,7 @@ impl FfmpegVideoDecoder {
                             pixel_format,
                             conversion,
                             pkt_timebase,
+                            orientation: Orientation::IDENTITY,
                             hw: None,
                             hw_v2: None,
                             v2_disabled: false,
@@ -349,6 +354,7 @@ impl FfmpegVideoDecoder {
                             pixel_format: PixelFormat::Nv12,
                             conversion: None,
                             pkt_timebase,
+                            orientation: Orientation::IDENTITY,
                             hw: None,
                             hw_v2: Some(hw_v2),
                             v2_disabled: false,
@@ -450,6 +456,7 @@ impl FfmpegVideoDecoder {
             pixel_format,
             conversion,
             pkt_timebase,
+            orientation: Orientation::IDENTITY,
             cpu_frame: ffmpeg_next::frame::Video::empty(),
             // 装了硬解时打开所报告的格式并不作数（`get_format` 要到第一次解帧
             // 才被调，候选不匹配还会静默落回软解），留 `None` 由首帧把通路配对；
@@ -832,6 +839,12 @@ impl FfmpegVideoDecoder {
         Ok(())
     }
 
+    /// 设置流级显示方向（容器 display matrix）。必须在第一帧之前调用。
+    pub fn with_orientation(mut self, orientation: Orientation) -> Self {
+        self.orientation = orientation;
+        self
+    }
+
     fn receive_frame_inner(&mut self) -> Result<Option<VideoFrame>> {
         let (ctx_space, ctx_primaries, ctx_range, ctx_transfer) = self.context_color();
         let decoder = self
@@ -878,8 +891,10 @@ impl FfmpegVideoDecoder {
                                 }
                                 t => ColorTransfer::from(t),
                             };
-                            let (display_width, display_height) =
+                            let orientation = frame_orientation(&frame).unwrap_or(self.orientation);
+                            let (dw, dh) =
                                 display_size(frame.width(), frame.height(), sar_num, sar_den);
+                            let (display_width, display_height) = orientation.apply_to_size(dw, dh);
                             return Ok(Some(VideoFrame {
                                 pts,
                                 time_base: self.pkt_timebase,
@@ -887,6 +902,7 @@ impl FfmpegVideoDecoder {
                                 height: frame.height(),
                                 display_width,
                                 display_height,
+                                orientation,
                                 format: match gpu_texture.format {
                                     GpuPixelFormat::Nv12 => PixelFormat::Nv12,
                                     GpuPixelFormat::P010 => PixelFormat::P010,
@@ -953,8 +969,11 @@ impl FfmpegVideoDecoder {
                     t => ColorTransfer::from(t),
                 };
                 // 编码宽高之外还要给渲染几何一份显示尺寸：非方形像素（SAR≠1）
-                // 的视频如果只按编码宽高等比适配，画面会被拉变形
-                let (display_width, display_height) = display_size(width, height, sar_num, sar_den);
+                // 的视频如果只按编码宽高等比适配，画面会被拉变形；旋转 90/270
+                // 的竖拍视频还要把宽高对调，否则舞台按横向矩形摆画面
+                let orientation = frame_orientation(&frame).unwrap_or(self.orientation);
+                let (dw, dh) = display_size(width, height, sar_num, sar_den);
+                let (display_width, display_height) = orientation.apply_to_size(dw, dh);
 
                 Ok(Some(VideoFrame {
                     pts,
@@ -963,6 +982,7 @@ impl FfmpegVideoDecoder {
                     height,
                     display_width,
                     display_height,
+                    orientation,
                     format: self.pixel_format,
                     color_space,
                     color_primaries,
@@ -975,6 +995,24 @@ impl FfmpegVideoDecoder {
             Err(e) if is_eagain(&e) => Ok(None),
             Err(e) => Err(DylError::Decode(format!("receive_frame: {e}"))),
         }
+    }
+}
+
+/// 读解码帧自带的 display matrix（`AV_FRAME_DATA_DISPLAYMATRIX`）。
+///
+/// 容器把方向放在流上时这里通常没有；但部分封装（以及部分硬件解码器回传的
+/// 帧）只在帧侧数据里带，流级为空。两者都看一遍才不至于漏掉方向。
+fn frame_orientation(frame: &ffmpeg_next::frame::Video) -> Option<Orientation> {
+    unsafe {
+        let side = ffmpeg_next::ffi::av_frame_get_side_data(
+            frame.as_ptr(),
+            ffmpeg_next::ffi::AVFrameSideDataType::AV_FRAME_DATA_DISPLAYMATRIX,
+        );
+        if side.is_null() || (*side).data.is_null() || (*side).size < 9 * 4 {
+            return None;
+        }
+        let matrix = std::slice::from_raw_parts((*side).data as *const i32, 9);
+        Orientation::from_display_matrix(matrix)
     }
 }
 

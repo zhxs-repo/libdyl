@@ -10,8 +10,8 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use crossbeam_channel::Receiver;
-use dyl_ffmpeg::{Packet, SubtitleCodecId};
-use dyl_subtitle::{AssEvent, SubtitleEngine, SubtitleEvent};
+use dyl_ffmpeg::{BitmapSubtitleDecoder, Packet, SubtitleCodecId};
+use dyl_subtitle::{AssEvent, BitmapCue, SubtitleEngine, SubtitleEvent};
 use parking_lot::Mutex;
 
 use crate::seek::{recv_current, Stamped};
@@ -32,27 +32,32 @@ pub enum SubtitlePacketMode {
     AssDialogue,
     /// 裸 UTF-8 文本（SRT、mov_text 等）
     PlainText,
-    /// 位图字幕等本引擎解不出文本的编码
+    /// 位图字幕（PGS/VobSub/DVB/XSUB）：走 FFmpeg subtitle 解码器 + 纹理 overlay
+    Bitmap,
+    /// 本引擎解不出的编码
     Unsupported,
 }
 
 impl SubtitlePacketMode {
-    /// 与 demuxer 选轨判据同源：位图字幕选进来也解不出文本
+    /// 与 demuxer 选轨判据同源：文本走文本解析，位图走位图解码器。
     pub fn for_codec(codec: Option<SubtitleCodecId>) -> Self {
         match codec {
             Some(id) if id.is_ass_like() => Self::AssDialogue,
             Some(id) if id.is_text() => Self::PlainText,
+            Some(id) if id.is_bitmap() => Self::Bitmap,
             _ => Self::Unsupported,
         }
     }
 }
 
 /// 字幕解码线程 — 读取 subtitle packets，解析事件，送入 SubtitleEngine
+#[allow(clippy::too_many_arguments)]
 pub fn subtitle_decode_loop(
     pipeline: Arc<crate::pipeline::Pipeline>,
     subtitle_pkt_rx: Receiver<Stamped<Packet>>,
     subtitle_engine: Arc<Mutex<SubtitleEngine>>,
     codec: Option<SubtitleCodecId>,
+    mut bitmap_decoder: Option<Box<dyn BitmapSubtitleDecoder>>,
 ) -> dyl_core::Result<()> {
     let mode = SubtitlePacketMode::for_codec(codec);
     tracing::info!(
@@ -78,6 +83,9 @@ pub fn subtitle_decode_loop(
         let seek_gen = pipeline.seek_generation.load(Ordering::Acquire);
         if seek_gen != last_seek_gen {
             last_seek_gen = seek_gen;
+            // 位图字幕没有“事件表”可以按时间重查：旧位置的 cue 必须整批丢掉，
+            // 否则 seek 后会显示上一段的画面直到下一个 display set。
+            subtitle_engine.lock().clear_bitmap_cues();
             // 上一条字幕的结束时间本应由下一个包决定，seek 后新位置的包不属于它；
             // 按默认时长收尾即可，直接丢弃会少一条字幕
             if let Some(ev) = prev.take() {
@@ -92,7 +100,14 @@ pub fn subtitle_decode_loop(
         }
 
         match recv_current(&subtitle_pkt_rx, seek_gen, RECV_TIMEOUT) {
-            Ok(stamped) => on_packet(stamped.item, mode, &mut prev, &mut buffered, &mut pushed),
+            Ok(stamped) => match mode {
+                SubtitlePacketMode::Bitmap => on_bitmap_packet(
+                    stamped.item,
+                    bitmap_decoder.as_deref_mut(),
+                    &subtitle_engine,
+                ),
+                _ => on_packet(stamped.item, mode, &mut prev, &mut buffered, &mut pushed),
+            },
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
         }
@@ -116,6 +131,59 @@ pub fn subtitle_decode_loop(
 
     tracing::info!("subtitle_decode_loop exiting");
     Ok(())
+}
+
+/// 解码一个位图字幕包并注入引擎。
+///
+/// PGS 的一个 display set 可能被容器拆成多个包（raw .sup）或合成一个包（MKV）；
+/// 解码器只有在拿到完整的 display segment 后才返回 `Some`，所以 `got=false`
+/// 是正常中间态，不能当成错误。
+fn on_bitmap_packet(
+    pkt: Packet,
+    decoder: Option<&mut (dyn BitmapSubtitleDecoder + '_)>,
+    engine: &Arc<Mutex<SubtitleEngine>>,
+) {
+    let Some(decoder) = decoder else {
+        return;
+    };
+    let Some(base) = pkt.pts_secs() else {
+        tracing::debug!("bitmap subtitle packet without pts, skipped");
+        return;
+    };
+    let canvas = decoder.canvas();
+    match decoder.decode(&pkt.data, pkt.pts.unwrap_or(0)) {
+        Ok(Some(frame)) => {
+            let start = base + frame.start_offset_ms as f64 / 1000.0;
+            if frame.bitmaps.is_empty() {
+                // 空 display set = 清屏：关闭上一条，不新增。
+                engine.lock().close_bitmap_cues(start);
+                return;
+            }
+            let end =
+                if frame.end_offset_ms != u32::MAX && frame.end_offset_ms > frame.start_offset_ms {
+                    base + frame.end_offset_ms as f64 / 1000.0
+                } else {
+                    f64::INFINITY
+                };
+            let cues: Vec<BitmapCue> = frame
+                .bitmaps
+                .into_iter()
+                .filter(|b| {
+                    b.width > 0
+                        && b.height > 0
+                        && b.rgba.len() == (b.width as usize) * (b.height as usize) * 4
+                })
+                .map(|b| BitmapCue::new(start, end, canvas, b.x, b.y, b.width, b.height, b.rgba))
+                .collect();
+            if cues.is_empty() {
+                tracing::warn!("bitmap subtitle display set produced no usable rect");
+                return;
+            }
+            engine.lock().append_bitmap_cues(cues);
+        }
+        Ok(None) => {}
+        Err(e) => tracing::warn!("bitmap subtitle decode failed at {base:.3}s: {e}"),
+    }
 }
 
 /// 处理一个字幕包
@@ -186,6 +254,8 @@ fn parse_packet(pkt: &Packet, mode: SubtitlePacketMode, start: f64, end: f64) ->
                 style: "Default".to_string(),
             })
         }),
+        // 位图字幕不走文本解析（由 on_bitmap_packet 处理）
+        SubtitlePacketMode::Bitmap => None,
         // 非文本字幕格式（如 DVB/PGS bitmap），暂不支持
         SubtitlePacketMode::Unsupported => None,
     }
@@ -293,7 +363,7 @@ mod tests {
         engine: Arc<Mutex<SubtitleEngine>>,
         codec: Option<SubtitleCodecId>,
     ) -> std::thread::JoinHandle<dyl_core::Result<()>> {
-        std::thread::spawn(move || subtitle_decode_loop(pipeline, pkt_rx, engine, codec))
+        std::thread::spawn(move || subtitle_decode_loop(pipeline, pkt_rx, engine, codec, None))
     }
 
     fn test_pipeline() -> Arc<crate::pipeline::Pipeline> {
@@ -383,7 +453,7 @@ mod tests {
         assert_eq!(ev.base.style, "Default");
     }
 
-    /// 位图字幕不会被误当文本（与 demuxer 选轨判据同源）
+    /// 字幕编码到解析路径的分派：文本走文本，位图走位图，未知才 Unsupported
     #[test]
     fn codec_modes_are_dispatched_from_capability() {
         assert_eq!(
@@ -401,6 +471,14 @@ mod tests {
         assert_eq!(
             SubtitlePacketMode::for_codec(Some(SubtitleCodecId::MovText)),
             SubtitlePacketMode::PlainText
+        );
+        assert_eq!(
+            SubtitlePacketMode::for_codec(Some(SubtitleCodecId::Pgs)),
+            SubtitlePacketMode::Bitmap
+        );
+        assert_eq!(
+            SubtitlePacketMode::for_codec(Some(SubtitleCodecId::DvdSub)),
+            SubtitlePacketMode::Bitmap
         );
         assert_eq!(
             SubtitlePacketMode::for_codec(Some(SubtitleCodecId::Unknown)),

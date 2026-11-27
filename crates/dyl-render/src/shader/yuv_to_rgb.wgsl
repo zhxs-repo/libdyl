@@ -29,8 +29,29 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
     );
     var out: VertexOutput;
     out.position = vec4<f32>(pos[vertex_index], 0.0, 1.0);
-    out.uv = uv[vertex_index];
+    out.uv = oriented_uv(uv[vertex_index]);
     return out;
+}
+
+/// 屏幕 uv → 源纹理 uv：先按 `rotation` 反解旋转，再按 `flip` 镜像。
+///
+/// 屏幕与纹理都是 y 向下的左手坐标，所以顺时针 90° 的逆变换是
+/// `(sx, sy) -> (sy, 1 - sx)`。竖拍视频的宽高已经在几何层交换过，
+/// 这里只负责把像素摆正，不改画布尺寸。
+fn oriented_uv(uv: vec2<f32>) -> vec2<f32> {
+    var t = uv;
+    switch (color.rotation) {
+        case 1u: { t = vec2<f32>(uv.y, 1.0 - uv.x); }
+        case 2u: { t = vec2<f32>(1.0 - uv.x, 1.0 - uv.y); }
+        case 3u: { t = vec2<f32>(1.0 - uv.y, uv.x); }
+        default: { t = uv; }
+    }
+    switch (color.flip) {
+        case 1u: { t.x = 1.0 - t.x; }
+        case 2u: { t.y = 1.0 - t.y; }
+        default: {}
+    }
+    return t;
 }
 
 @group(0) @binding(0) var y_texture: texture_2d<f32>;
@@ -47,8 +68,10 @@ struct ColorParams {
     dst_peak_nits: f32,
     /// 无静态元数据时假定的内容峰值（默认 1000）
     src_peak_nits: f32,
-    _pad0: f32,
-    _pad1: f32,
+    /// 顺时针旋转的四分之一圈数（0..3），来自容器 display matrix
+    rotation: u32,
+    /// 镜像：0 = 无，1 = 水平，2 = 垂直
+    flip: u32,
 };
 
 @group(0) @binding(3) var<uniform> color: ColorParams;

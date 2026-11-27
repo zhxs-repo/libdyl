@@ -50,6 +50,15 @@ impl AbiVersion {
         patch: 0,
     };
 
+    /// `0.9.0`：`load_file` 增加可选 `headers` / `proxy`（HTTP 请求头与代理）；
+    /// `capabilities.protocols` 扩展为 ftp/sftp/smb/rtsp/rtmp/rtmps/tcp/udp/srt
+    /// 之中本构建实际支持的子集。
+    pub const V0_9_0: Self = Self {
+        major: 0,
+        minor: 9,
+        patch: 0,
+    };
+
     /// `(major<<16)|(minor<<8)|patch`，与 `dyl_abi_version()` 一致。
     pub const fn packed(self) -> u32 {
         ((self.major as u32) << 16) | ((self.minor as u32) << 8) | self.patch as u32
@@ -62,12 +71,13 @@ pub struct Capabilities {
     pub abi: AbiVersion,
     pub platform: String,
     pub gpu_backends: Vec<String>,
-    /// `load_file` 接受的 **URL** 协议，如 `http`、`https`。
+    /// `load_file` 接受的 **URL** 协议，如 `http`、`https`、`ftp`、`smb`、`rtsp`。
     ///
-    /// 值是"本构建实际编译且内核放行"的集合（ADR-13）。它确实决定
+    /// 值是"本构建实际支持且内核放行"的集合（ADR-13）。它确实决定
     /// `load_file` 放行哪些 scheme（其余同步 `not_supported`），因此必须如实：
-    /// 没有 TLS 后端的构建（Android）只有 `http`。本地路径不是协议，不在表内；
-    /// `file://` URL 同样被拒绝，本地文件请直接传路径。
+    /// 没有 TLS 后端的构建（Android）只有 `http`，没编 `libsmbclient` 的构建没有
+    /// `smb`。本地路径不是协议，不在表内；`file://` URL 同样被拒绝，本地文件请
+    /// 直接传路径。
     pub protocols: Vec<String>,
     pub presentation: PresentationCapabilities,
     pub features: FeatureCapabilities,

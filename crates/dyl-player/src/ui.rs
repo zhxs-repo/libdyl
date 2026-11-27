@@ -407,7 +407,7 @@ fn draw_controls(
         if ui.button("加载").clicked() || submitted {
             let path = state.path_input.trim().to_string();
             if !path.is_empty() {
-                actions.push(UiAction::Command(Command::LoadFile { url: path }));
+                actions.push(UiAction::Command(Command::load_file(path)));
             }
         }
     });
@@ -416,7 +416,7 @@ fn draw_controls(
 /// 音轨与字幕轨菜单，数据源就是 `media.tracks`。
 ///
 /// 视频轨不列：内核对 `kind: video` 直接 `not_supported`，列出来等于撒谎。
-/// 位图字幕轨列出来但禁用：内核只解码文本字幕。
+/// 文本与位图字幕都可切；只有内核认不出的编码保持禁用并给出原因。
 fn draw_track_menus(ui: &mut egui::Ui, snapshot: &Snapshot, actions: &mut Vec<UiAction>) {
     let Some(media) = &snapshot.media else {
         return;
@@ -465,7 +465,7 @@ fn draw_track_menu(
                         index: track.index,
                     }));
                 } else if !switchable {
-                    response.on_hover_text("位图字幕：内核不解码，无法切换");
+                    response.on_hover_text("该字幕编码内核不支持，无法切换");
                 }
             }
         });
@@ -523,18 +523,24 @@ fn decode_label(decode: &DecodeSnapshot) -> String {
     }
 }
 
-/// 内核的文本字幕门（`SubtitleCodecId::is_text`）对认不出的 codec 统一报 `unknown`，
-/// 所以这里按 codec 标签判断，位图字幕（PGS/DVD/DVB/…）一律不可切。
+/// 可切换的轨道：视频轨不可切（内核对 `kind: video` 直接拒绝）；
+/// 字幕轨认文本与位图两套编码，`unknown`/未识别编码保持禁用。
 fn track_switchable(track: &TrackInfo) -> bool {
     match track.kind {
         TrackKind::Video => false,
         TrackKind::Audio => true,
-        TrackKind::Subtitle => {
-            matches!(
-                track.codec.as_str(),
-                "ass" | "ssa" | "subrip" | "srt" | "mov_text"
-            )
-        }
+        TrackKind::Subtitle => matches!(
+            track.codec.as_str(),
+            "ass"
+                | "ssa"
+                | "subrip"
+                | "srt"
+                | "mov_text"
+                | "hdmv_pgs_subtitle"
+                | "dvd_subtitle"
+                | "dvb_subtitle"
+                | "xsub"
+        ),
     }
 }
 
@@ -794,16 +800,22 @@ mod tests {
     }
 
     #[test]
-    fn only_text_subtitle_tracks_are_switchable() {
-        for codec in ["ass", "ssa", "subrip", "srt", "mov_text"] {
+    fn text_and_bitmap_subtitle_tracks_are_switchable() {
+        for codec in [
+            "ass",
+            "ssa",
+            "subrip",
+            "srt",
+            "mov_text",
+            "hdmv_pgs_subtitle",
+            "dvd_subtitle",
+            "dvb_subtitle",
+            "xsub",
+        ] {
             assert!(track_switchable(&track(TrackKind::Subtitle, codec)));
         }
-        // 内核把认不出的字幕 codec 统一报 unknown，位图字幕（PGS/DVD/DVB）就在这里
+        // 内核认不出的 codec 统一报 unknown，保持禁用。
         assert!(!track_switchable(&track(TrackKind::Subtitle, "unknown")));
-        assert!(!track_switchable(&track(
-            TrackKind::Subtitle,
-            "hdmv_pgs_subtitle"
-        )));
         assert!(track_switchable(&track(TrackKind::Audio, "flac")));
         assert!(!track_switchable(&track(TrackKind::Video, "h264")));
     }

@@ -120,7 +120,7 @@ fn synchronous_validation_rejects_bad_shape_and_ranges() {
             command: Command::Play,
         },
         CommandEnvelope::with_request_id(0, Command::Play),
-        CommandEnvelope::with_request_id(2, Command::LoadFile { url: "  ".into() }),
+        CommandEnvelope::with_request_id(2, Command::load_file("  ")),
         CommandEnvelope::with_request_id(3, Command::SetVolume { volume: 101 }),
         CommandEnvelope::with_request_id(4, Command::SetDanmakuOpacity { opacity: 101 }),
     ];
@@ -199,9 +199,7 @@ fn missing_file_load_fails_asynchronously_and_clears_source() {
     engine
         .command(CommandEnvelope::with_request_id(
             42,
-            Command::LoadFile {
-                url: missing.clone(),
-            },
+            Command::load_file(missing.clone()),
         ))
         .expect("load_file passes synchronous validation");
 

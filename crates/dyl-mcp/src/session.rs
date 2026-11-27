@@ -63,9 +63,7 @@ impl SessionManager {
         let envelope = CommandEnvelope {
             schema: SCHEMA_VERSION,
             request_id: None,
-            command: Command::LoadFile {
-                url: source.to_string(),
-            },
+            command: Command::load_file(source.to_string()),
         };
         let load_request_id = match engine.command(envelope) {
             Ok(request_id) => request_id,

@@ -39,9 +39,7 @@ fn main() {
     };
 
     let request = engine
-        .command(CommandEnvelope::new(Command::LoadFile {
-            url: source.clone(),
-        }))
+        .command(CommandEnvelope::new(Command::load_file(source.clone())))
         .expect("load_file must be accepted");
     let loaded = wait_completion(&events, request);
     check(

@@ -408,9 +408,7 @@ fn run_case_inner(id: &str, case: &Value, corpus_dir: &Path, args: &Args) -> Val
     sink.rebase();
     let load_mono = mono_secs();
     let opened = Instant::now();
-    let load_id = match engine.command(CommandEnvelope::new(Command::LoadFile {
-        url: source.clone(),
-    })) {
+    let load_id = match engine.command(CommandEnvelope::new(Command::load_file(source.clone()))) {
         Ok(req) => req,
         Err(e) => {
             // 同步拒绝：契约层的 not_supported / invalid_state，同样是可测的结论

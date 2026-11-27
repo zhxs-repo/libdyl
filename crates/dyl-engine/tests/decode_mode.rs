@@ -143,9 +143,7 @@ fn load_and_play(
     let request_id = engine
         .command(CommandEnvelope::with_request_id(
             1,
-            Command::LoadFile {
-                url: asset.to_string_lossy().to_string(),
-            },
+            Command::load_file(asset.to_string_lossy().to_string()),
         ))
         .expect("load_file is accepted");
     let deadline = Instant::now() + WAIT;

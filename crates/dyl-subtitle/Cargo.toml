@@ -9,6 +9,7 @@ dyl-core = { path = "../dyl-core" }
 dyl-render = { path = "../dyl-render" }
 wgpu = { workspace = true }
 serde = { workspace = true }
+encoding_rs = { workspace = true }
 tracing = { workspace = true }
 ab_glyph = "0.2"
 parking_lot = { workspace = true }

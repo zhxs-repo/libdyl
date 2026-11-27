@@ -339,9 +339,43 @@ impl Pipeline {
         // 获取 codec contexts
         let video_codec_ctx = demuxer.take_video_codec_context();
         let audio_codec_ctx = demuxer.take_audio_codec_context();
-        let _subtitle_codec_ctx = demuxer.take_subtitle_codec_context();
+        let subtitle_codec_ctx = demuxer.take_subtitle_codec_context();
+        let bitmap_decoder = match info.subtitle_codec_id {
+            Some(codec) if codec.is_bitmap() => {
+                let ctx = subtitle_codec_ctx.ok_or_else(|| {
+                    dyl_core::DylError::Pipeline(
+                        "bitmap subtitle stream has no codec context".into(),
+                    )
+                })?;
+                let canvas = if info.subtitle_width > 0 && info.subtitle_height > 0 {
+                    (info.subtitle_width, info.subtitle_height)
+                } else {
+                    (info.display_width, info.display_height)
+                };
+                Some(dyl_ffmpeg::open_bitmap_subtitle_decoder(ctx, canvas)?)
+            }
+            _ => None,
+        };
         let has_video = video_codec_ctx.is_some() || video_info.is_some();
         let has_subtitle = info.subtitle_stream_index.is_some() && subtitle_engine.is_some();
+
+        // 新管线从 0 开始喂字幕；上一位置的位图 cue 不能留到这一次播放。
+        if let Some(engine) = subtitle_engine.as_ref() {
+            engine.lock().clear_bitmap_cues();
+        }
+
+        // 内嵌字体附件（MKV Attachment）先装进字幕字体索引，再开始喂字幕包：
+        // ASS 的 `Fontname` 可能在第一条字幕出现时就要求这个 face。即使当前没有
+        // 选中内嵌字幕轨，也要装——外挂 ASS 同样可能引用字体组的字体。
+        let embedded_fonts = demuxer.take_embedded_fonts();
+        if let Some(engine) = subtitle_engine.as_ref() {
+            if !embedded_fonts.is_empty() {
+                let mut engine = engine.lock();
+                for font in embedded_fonts {
+                    engine.register_embedded_font(&font.name, font.data);
+                }
+            }
+        }
 
         // 创建 channels
         // 载荷带 seek generation：seek 后在途的旧 generation 数据由消费端直接丢弃，
@@ -421,10 +455,13 @@ impl Pipeline {
             } else {
                 None
             };
+            // 方向要在第一帧之前就位：解码器用它算显示宽高，渲染器靠它摆画面。
+            // 流级缺失时解码器还会再看帧侧 display matrix。
             let decoder = if let Some(ctx) = video_codec_ctx {
                 FfmpegVideoDecoder::with_policy(ctx, decode_policy, hw_v2)?
+                    .with_orientation(info.orientation)
             } else {
-                FfmpegVideoDecoder::new()
+                FfmpegVideoDecoder::new().with_orientation(info.orientation)
             };
             self.set_decode_is_zero_copy(decoder.is_zero_copy());
             self.set_decode_device(decoder.hardware_device());
@@ -531,7 +568,7 @@ impl Pipeline {
                 .name(format!("dyl-subtitle-{}", self.trace_id))
                 .spawn(move || {
                     Self::run_thread(|| {
-                        subtitle_decode_loop(p, subtitle_pkt_rx, sub_engine, codec)
+                        subtitle_decode_loop(p, subtitle_pkt_rx, sub_engine, codec, bitmap_decoder)
                     })
                     .unwrap_or_else(|e| reporter.report_failure("subtitle thread", &e));
                 })

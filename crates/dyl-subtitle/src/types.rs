@@ -1,6 +1,8 @@
 //! 字幕数据模型
 
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 /// 字幕事件 — 一条字幕的显示时间范围和内容
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -13,6 +15,58 @@ pub struct SubtitleEvent {
     pub text: String,
     /// 样式名称（ASS 格式中的 Style 字段，SRT 默认为 "Default"）
     pub style: String,
+}
+
+/// 位图字幕 cue（PGS/VobSub/DVB/XSUB）。
+///
+/// 与文本事件不同，位图不能按行/样式重新排版：解码器给出的 RGBA 就是要上屏的
+/// 像素，只能整体缩放。`x/y/width/height` 的坐标系是 `canvas_width/height`
+/// （字幕流自己的画布），渲染时按 contain 映射到视频画面矩形。
+#[derive(Debug, Clone)]
+pub struct BitmapCue {
+    /// 进程内唯一 id：渲染端用它做纹理缓存键（同一 display set 的多个 rect 共享
+    /// 一个时间区间，但纹理不同）。
+    pub id: u64,
+    pub start: f64,
+    /// `f64::INFINITY` = 一直显示到下一条 display set（PGS 没有显式结束时间）。
+    pub end: f64,
+    pub canvas_width: u32,
+    pub canvas_height: u32,
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+    /// RGBA8，长度 = width × height × 4
+    pub rgba: Arc<Vec<u8>>,
+}
+
+static NEXT_BITMAP_CUE_ID: AtomicU64 = AtomicU64::new(1);
+
+impl BitmapCue {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        start: f64,
+        end: f64,
+        canvas: (u32, u32),
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    ) -> Self {
+        Self {
+            id: NEXT_BITMAP_CUE_ID.fetch_add(1, Ordering::Relaxed),
+            start,
+            end,
+            canvas_width: canvas.0,
+            canvas_height: canvas.1,
+            x,
+            y,
+            width,
+            height,
+            rgba: Arc::new(rgba),
+        }
+    }
 }
 
 /// 字幕轨道信息

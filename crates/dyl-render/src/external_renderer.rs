@@ -1060,6 +1060,7 @@ mod tests {
             height: 240,
             display_width: 320,
             display_height: 240,
+            orientation: Default::default(),
             format: dyl_ffmpeg::PixelFormat::Nv12,
             color_space: dyl_ffmpeg::ColorSpace::Unspecified,
             color_primaries: dyl_ffmpeg::ColorPrimaries::Unspecified,

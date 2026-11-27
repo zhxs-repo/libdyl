@@ -38,6 +38,9 @@ bytemuck = { version = "1", features = ["derive"] }
 parking_lot = "0.12"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# 外挂字幕的字符集解码（GB18030 / BIG5 / Shift-JIS / UTF-16）。纯 Rust、无 unsafe 暴露，
+# 表驱动；不引入系统 iconv（Android 构建已 --disable-autodetect，系统也没有 iconv）。
+encoding_rs = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # winit is shell-only (dyl-player + cli_player). android-native-activity is

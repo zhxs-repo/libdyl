@@ -2,7 +2,8 @@ use std::ffi::{c_int, c_void, CString};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use crate::source::{classify, SourceKind};
+use crate::orientation::Orientation;
+use crate::source::{classify, SourceKind, SourceOptions};
 use crate::types::*;
 use dyl_core::{DylError, Result};
 use ffmpeg_next::format::stream::Disposition;
@@ -28,6 +29,15 @@ const NETWORK_RECONNECT_DELAY_MAX: i64 = 4;
 /// 100 MB 会让起播等待变得不可接受。
 const LOCAL_PROBE_ESCALATED: (i64, i64) = (100_000_000, 100_000_000);
 const NETWORK_PROBE_ESCALATED: (i64, i64) = (16_000_000, 30_000_000);
+
+/// 内嵌字体附件的资源上限。
+///
+/// MKV 的 `Attachment` 是不可信输入：字幕组正常只带 1-3 个字体，几十 MB；
+/// 恶意/损坏文件可以塞几百个附件把内存吃光。这里同时限制个数与总字节，
+/// 单个附件也设上限，超限只跳过并告警，不让整次加载失败。
+const MAX_EMBEDDED_FONTS: usize = 64;
+const MAX_EMBEDDED_FONT_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+const MAX_EMBEDDED_FONT_BYTES: usize = 16 * 1024 * 1024;
 
 /// 打开时的选轨意图。
 ///
@@ -65,6 +75,14 @@ pub trait Demuxer: Send {
     /// 获取媒体信息（open 后可用）
     fn info(&self) -> Option<&MediaInfo>;
 
+    /// 取出容器内嵌的字体附件（MKV `Attachment`）。
+    ///
+    /// 只在 `open` 成功后可用，且是消费式的：调用方拿到后由字幕引擎装入字体索引。
+    /// 默认空实现，方便测试用的脚本化 demuxer 不必关心附件。
+    fn take_embedded_fonts(&mut self) -> Vec<EmbeddedFont> {
+        Vec::new()
+    }
+
     /// 获取视频流的 CodecContext（用于解码器初始化）
     fn take_video_codec_context(&mut self) -> Option<ffmpeg_next::codec::Context>;
 
@@ -92,6 +110,8 @@ pub struct FfmpegDemuxer {
     interrupt: Option<InterruptHandle>,
     /// 缓存每个流的 time_base，避免每个 packet 查找
     time_bases: Vec<ffmpeg_next::Rational>,
+    /// 容器内嵌字体附件；`open` 时收集，`take_embedded_fonts` 取走
+    embedded_fonts: Vec<EmbeddedFont>,
 }
 
 // Safety: FfmpegDemuxer is only used from one thread at a time
@@ -107,6 +127,7 @@ impl FfmpegDemuxer {
             input: None,
             interrupt: None,
             time_bases: Vec::new(),
+            embedded_fonts: Vec::new(),
         }
     }
 }
@@ -117,17 +138,30 @@ impl Default for FfmpegDemuxer {
     }
 }
 
-impl Demuxer for FfmpegDemuxer {
-    fn open(
+impl FfmpegDemuxer {
+    /// 打开来源并按 `selection` 选轨，附带请求头与代理。
+    ///
+    /// `options` 只对 http/https 生效（[`SourceKind::accepts_http_options`]）；
+    /// 其余来源即使带了头也不会被静默塞进请求 —— 那些协议没有统一的头语义。
+    /// 这里不打印头的值：`Authorization` 之类的凭据不该进日志。
+    pub fn open_with(
         &mut self,
         url: &str,
         selection: &TrackSelection,
         shutdown: Arc<AtomicBool>,
+        options: &SourceOptions,
     ) -> Result<()> {
-        tracing::info!("FfmpegDemuxer::open({}) {:?}", url, selection);
+        tracing::info!(
+            "FfmpegDemuxer::open({}) {:?} headers={} proxy={}",
+            url,
+            selection,
+            options.headers().len(),
+            options.proxy().is_some()
+        );
+        self.embedded_fonts.clear();
 
         let kind = classify(url)?;
-        let (mut input, interrupt) = open_input(url, kind, shutdown)?;
+        let (mut input, interrupt) = open_input(url, kind, shutdown, options)?;
 
         // 快速探测没拿到视频的宽高/帧率时升级一次再读。中途开录的文件、
         // 拼接 TS、无索引裸流都会这样。升级会原地补齐 codecpar，所以必须在
@@ -179,6 +213,9 @@ impl Demuxer for FfmpegDemuxer {
             });
         }
 
+        // 附件（字体）不是可播放轨道，单独收集；超过预算的跳过并告警。
+        self.embedded_fonts = collect_embedded_fonts(&input);
+
         // 第二遍：显式指定的轨必须校验，未指定的按 default 标记优先、其余容器顺序；
         // 内核只渲染文本字幕，位图字幕（PGS/DVB）选了解码线程也出不了字，宁可不选
         let video_stream_index = resolve_track(&probes, TrackKind::Video, selection.video)?;
@@ -208,6 +245,9 @@ impl Demuxer for FfmpegDemuxer {
         let mut channels = 0u32;
         let mut sample_format = SampleFormat::Unknown;
         let mut subtitle_script: Option<Vec<u8>> = None;
+        let mut subtitle_width = 0u32;
+        let mut subtitle_height = 0u32;
+        let mut orientation = Orientation::IDENTITY;
 
         // 第三遍：只为选中的流取参数并建解码上下文
         for (i, stream) in input.streams().enumerate() {
@@ -239,6 +279,11 @@ impl Demuxer for FfmpegDemuxer {
                         video_sar = (sar.num, sar.den);
                         (display_width, display_height) =
                             display_size(width, height, sar.num, sar.den);
+                        // 竖拍视频的编码尺寸是横的：几何必须按旋转后的宽高算，
+                        // 否则画面会被塞进横向矩形，字幕坐标也跟着错
+                        orientation = stream_orientation(codecpar).unwrap_or_default();
+                        (display_width, display_height) =
+                            orientation.apply_to_size(display_width, display_height);
                         let av_fmt: ffmpeg_next::ffi::AVPixelFormat =
                             std::mem::transmute((*codecpar).format);
                         pixel_format = PixelFormat::from(ffmpeg_next::format::Pixel::from(av_fmt));
@@ -287,6 +332,8 @@ impl Demuxer for FfmpegDemuxer {
                     // 安全接口，取法与上面的视频/音频参数一致
                     unsafe {
                         let codecpar = (*stream.as_ptr()).codecpar;
+                        subtitle_width = (*codecpar).width.max(0) as u32;
+                        subtitle_height = (*codecpar).height.max(0) as u32;
                         let size = (*codecpar).extradata_size;
                         let ptr = (*codecpar).extradata;
                         if !ptr.is_null() && size > 0 {
@@ -340,6 +387,9 @@ impl Demuxer for FfmpegDemuxer {
             video_codec_id,
             audio_codec_id,
             subtitle_codec_id,
+            subtitle_width,
+            subtitle_height,
+            orientation,
             width,
             height,
             display_width,
@@ -398,6 +448,17 @@ impl Demuxer for FfmpegDemuxer {
         self.interrupt = Some(interrupt);
         Ok(())
     }
+}
+
+impl Demuxer for FfmpegDemuxer {
+    fn open(
+        &mut self,
+        url: &str,
+        selection: &TrackSelection,
+        shutdown: Arc<AtomicBool>,
+    ) -> Result<()> {
+        self.open_with(url, selection, shutdown, &SourceOptions::default())
+    }
 
     fn read_packet(&mut self) -> Result<Option<Packet>> {
         let input = self
@@ -449,6 +510,10 @@ impl Demuxer for FfmpegDemuxer {
 
     fn info(&self) -> Option<&MediaInfo> {
         self.info.as_ref()
+    }
+
+    fn take_embedded_fonts(&mut self) -> Vec<EmbeddedFont> {
+        std::mem::take(&mut self.embedded_fonts)
     }
 
     fn take_video_codec_context(&mut self) -> Option<ffmpeg_next::codec::Context> {
@@ -530,18 +595,36 @@ extern "C" fn interrupt_trampoline(opaque: *mut c_void) -> c_int {
 /// 刻意不开 `reconnect_on_network_error`：它连"首次连接失败"也重试，实测一个
 /// 拒绝连接的 URL 从 5.5s 变成 26s（4 次尝试 0/1/3s 退避）才报错，加载阶段
 /// 等待过久。中途硬断由 `rw_timeout` 兜底成 demux 错误。
-fn open_options(kind: SourceKind) -> Vec<(&'static str, String)> {
+fn open_options(kind: SourceKind, options: &SourceOptions) -> Vec<(&'static str, String)> {
     if !kind.is_network() {
         return Vec::new();
     }
-    vec![
+    let mut dict = vec![
         ("rw_timeout", NETWORK_RW_TIMEOUT_US.to_string()),
         ("reconnect", "1".to_string()),
         (
             "reconnect_delay_max",
             NETWORK_RECONNECT_DELAY_MAX.to_string(),
         ),
-    ]
+    ];
+
+    if kind.accepts_http_options() {
+        // User-Agent / Referer 有专用 AVOption，重复放进 headers 会让服务器
+        // 收到两行同名头（FFmpeg 自己的默认值在前），行为取决于服务器实现。
+        if let Some(ua) = options.header("user-agent") {
+            dict.push(("user_agent", ua.to_string()));
+        }
+        if let Some(referer) = options.header("referer") {
+            dict.push(("referer", referer.to_string()));
+        }
+        if let Some(block) = options.header_block() {
+            dict.push(("headers", block));
+        }
+        if let Some(proxy) = options.proxy() {
+            dict.push(("http_proxy", proxy.to_string()));
+        }
+    }
+    dict
 }
 
 /// 打开来源并安装中断回调。
@@ -553,6 +636,7 @@ fn open_input(
     url: &str,
     kind: SourceKind,
     shutdown: Arc<AtomicBool>,
+    options: &SourceOptions,
 ) -> Result<(ffmpeg_next::format::context::Input, InterruptHandle)> {
     use ffmpeg_next::ffi;
 
@@ -560,7 +644,7 @@ fn open_input(
         .map_err(|_| DylError::InvalidArgument("source URL contains NUL".into()))?;
 
     let mut dict: *mut ffi::AVDictionary = std::ptr::null_mut();
-    for (key, value) in open_options(kind) {
+    for (key, value) in open_options(kind, options) {
         let key = CString::new(key).expect("option key has no NUL");
         let value = CString::new(value).expect("option value has no NUL");
         unsafe { ffi::av_dict_set(&mut dict, key.as_ptr(), value.as_ptr(), 0) };
@@ -710,15 +794,18 @@ fn pick(
 
 /// 显式指定的轨道必须真实存在、类型对得上、内核解得动；`None` 回退自动选择。
 ///
-/// 字幕的文本门（[`SubtitleCodecId::is_text`]）对显式选择和自动选择是同一条规则：
-/// 切到 PGS/DVB 位图轨会得到 `not_supported`，而不是一个静默不出字的管线。
+/// 字幕门对显式选择和自动选择是同一条规则：文本轨与位图轨都可选，
+/// 未知/不支持的字幕编码才拒绝。
 fn resolve_track(
     probes: &[StreamProbe],
     kind: TrackKind,
     requested: Option<usize>,
 ) -> Result<Option<usize>> {
     let accepts = |p: &StreamProbe| match kind {
-        TrackKind::Subtitle => SubtitleCodecId::from(p.codec_id).is_text(),
+        TrackKind::Subtitle => {
+            let codec = SubtitleCodecId::from(p.codec_id);
+            codec.is_text() || codec.is_bitmap()
+        }
         _ => true,
     };
     let Some(index) = requested else {
@@ -738,7 +825,7 @@ fn resolve_track(
     }
     if !accepts(probe) {
         return Err(DylError::NotSupported(format!(
-            "stream {index} subtitle codec {} is not a text format",
+            "stream {index} subtitle codec {} is not a supported subtitle format",
             track_codec_label(probe.kind, probe.codec_id)
         )));
     }
@@ -788,6 +875,150 @@ fn dict_text(stream: &ffmpeg_next::format::stream::Stream<'_>, key: &str) -> Opt
         return None;
     }
     Some(value.to_string())
+}
+
+/// 收集容器内嵌字体附件（MKV `Attachment`）。
+///
+/// 字体字节在 `codecpar.extradata` 里，和字幕的 CodecPrivate 是同一套取法。
+/// 只认字体：封面图、普通附件不读；超过个数/字节预算的跳过并告警，不影响播放。
+fn collect_embedded_fonts(input: &ffmpeg_next::format::context::Input) -> Vec<EmbeddedFont> {
+    let mut fonts = Vec::new();
+    let mut total = 0usize;
+
+    for (index, stream) in input.streams().enumerate() {
+        if stream.parameters().medium() != ffmpeg_next::media::Type::Attachment {
+            continue;
+        }
+        if fonts.len() >= MAX_EMBEDDED_FONTS {
+            tracing::warn!("demuxer: 内嵌字体超过 {} 个，其余跳过", MAX_EMBEDDED_FONTS);
+            break;
+        }
+
+        let filename = dict_text(&stream, "filename");
+        let mimetype = dict_text(&stream, "mimetype");
+        if !looks_like_font(
+            filename.as_deref(),
+            mimetype.as_deref(),
+            stream.parameters().id(),
+        ) {
+            tracing::debug!(
+                "demuxer: 跳过非字体附件 {} (name={:?}, mime={:?})",
+                index,
+                filename,
+                mimetype
+            );
+            continue;
+        }
+
+        let (size, ptr) = unsafe {
+            let codecpar = (*stream.as_ptr()).codecpar;
+            (
+                (*codecpar).extradata_size.max(0) as usize,
+                (*codecpar).extradata,
+            )
+        };
+        if size == 0 || ptr.is_null() {
+            tracing::debug!("demuxer: 字体附件 {} 没有数据，跳过", index);
+            continue;
+        }
+        if size > MAX_EMBEDDED_FONT_BYTES {
+            tracing::warn!(
+                "demuxer: 字体附件 {} 过大（{}B > {}B），跳过",
+                index,
+                size,
+                MAX_EMBEDDED_FONT_BYTES
+            );
+            continue;
+        }
+        if total + size > MAX_EMBEDDED_FONT_TOTAL_BYTES {
+            tracing::warn!(
+                "demuxer: 内嵌字体总量超过 {}B，其余跳过",
+                MAX_EMBEDDED_FONT_TOTAL_BYTES
+            );
+            break;
+        }
+
+        let data = unsafe { std::slice::from_raw_parts(ptr as *const u8, size).to_vec() };
+        total += size;
+        let name = filename.unwrap_or_else(|| format!("attachment-{index}.ttf"));
+        tracing::info!("demuxer: 内嵌字体附件 {:?}（{}B）", name, size);
+        fonts.push(EmbeddedFont { name, data });
+    }
+
+    if !fonts.is_empty() {
+        tracing::info!("demuxer: 共 {} 个内嵌字体附件，{}B", fonts.len(), total);
+    }
+    fonts
+}
+
+/// 附件是不是字体：codec id / mimetype / 文件名后缀，任一命中即可。
+///
+/// MKV 的附件 codec id 常是 `none`，只能靠 `mimetype`/`filename` 兜底；
+/// 命名不规范时宁可漏收（回退系统字体），也不把图片当字体塞进字体索引。
+fn looks_like_font(
+    filename: Option<&str>,
+    mimetype: Option<&str>,
+    codec: ffmpeg_next::codec::Id,
+) -> bool {
+    if matches!(
+        codec,
+        ffmpeg_next::codec::Id::TTF | ffmpeg_next::codec::Id::OTF
+    ) {
+        return true;
+    }
+    if let Some(mime) = mimetype {
+        let lower = mime.to_ascii_lowercase();
+        if lower.contains("font") || lower.contains("truetype") || lower.contains("opentype") {
+            return true;
+        }
+    }
+    filename
+        .map(|name| {
+            let lower = name.to_ascii_lowercase();
+            [".ttf", ".otf", ".ttc", ".otc"]
+                .iter()
+                .any(|ext| lower.ends_with(ext))
+        })
+        .unwrap_or(false)
+}
+
+/// 读流级 display matrix（9 个 16.16 定点 int32）。
+///
+/// FFmpeg 7 起侧数据挂在 `AVCodecParameters::coded_side_data`（`AVStream::side_data`
+/// 已删除）。矩阵缺失或表达不了（斜角/带缩放）时返回 `None`，调用方按"不旋转"处理。
+unsafe fn stream_orientation(
+    codecpar: *const ffmpeg_next::ffi::AVCodecParameters,
+) -> Option<Orientation> {
+    use ffmpeg_next::ffi;
+
+    if codecpar.is_null() {
+        return None;
+    }
+    let count = (*codecpar).nb_coded_side_data;
+    if count <= 0 || (*codecpar).coded_side_data.is_null() {
+        return None;
+    }
+    let items = std::slice::from_raw_parts((*codecpar).coded_side_data, count as usize);
+    for item in items {
+        if item.type_ != ffi::AVPacketSideDataType::AV_PKT_DATA_DISPLAYMATRIX {
+            continue;
+        }
+        // 只认完整的 9 元矩阵：尺寸不对说明布局变了，猜等于画错
+        if item.size < 9 * std::mem::size_of::<i32>() || item.data.is_null() {
+            tracing::warn!(
+                "demuxer: display matrix 侧数据长度异常 ({} bytes)，忽略",
+                item.size
+            );
+            return None;
+        }
+        let matrix = std::slice::from_raw_parts(item.data as *const i32, 9);
+        let orientation = Orientation::from_display_matrix(matrix);
+        if orientation.is_none() {
+            tracing::warn!("demuxer: display matrix 不是 90° 的整数倍，按不旋转处理");
+        }
+        return orientation;
+    }
+    None
 }
 
 fn parse_chapters(input: &ffmpeg_next::format::context::Input) -> Vec<ChapterInfo> {
@@ -855,12 +1086,13 @@ mod tests {
         assert_eq!(trip(), 1);
     }
 
-    /// 本地文件不吃网络 AVOptions；http(s) 必须带超时与重连
+    /// 本地文件不吃网络 AVOptions；网络来源必须带超时与重连
     #[test]
     fn network_options_are_only_set_for_urls() {
-        assert!(open_options(SourceKind::LocalPath).is_empty());
-        for kind in [SourceKind::Http, SourceKind::Https] {
-            let options = open_options(kind);
+        let none = SourceOptions::default();
+        assert!(open_options(SourceKind::LocalPath, &none).is_empty());
+        for kind in [SourceKind::Http, SourceKind::Https, SourceKind::Remote] {
+            let options = open_options(kind, &none);
             assert!(
                 options
                     .iter()
@@ -871,7 +1103,42 @@ mod tests {
                 options.iter().any(|(k, _)| *k == "reconnect"),
                 "{kind:?} 缺少 reconnect"
             );
+            // 没有头的时候不要塞空的 headers 选项
+            assert!(
+                !options.iter().any(|(k, _)| *k == "headers"),
+                "{kind:?} 不该有空的 headers"
+            );
         }
+    }
+
+    /// 请求头映射：UA/Referer 走专用选项，其余拼进 headers；代理只在 http(s) 生效
+    #[test]
+    fn http_options_map_headers_and_proxy() {
+        let mut headers = std::collections::BTreeMap::new();
+        headers.insert("User-Agent".to_string(), "dyl/1.0".to_string());
+        headers.insert("Referer".to_string(), "https://example.com/".to_string());
+        headers.insert("Authorization".to_string(), "Bearer t".to_string());
+        let opts = SourceOptions::new(Some(&headers), Some("http://127.0.0.1:7890")).unwrap();
+
+        let http = open_options(SourceKind::Http, &opts);
+        assert!(http
+            .iter()
+            .any(|(k, v)| *k == "user_agent" && v == "dyl/1.0"));
+        assert!(http
+            .iter()
+            .any(|(k, v)| *k == "referer" && v == "https://example.com/"));
+        assert!(http
+            .iter()
+            .any(|(k, v)| *k == "headers" && v == "Authorization: Bearer t"));
+        assert!(http
+            .iter()
+            .any(|(k, v)| *k == "http_proxy" && v == "http://127.0.0.1:7890"));
+
+        // 非 HTTP 来源：头与代理都没有意义，不能偷偷塞进 AVIO
+        let remote = open_options(SourceKind::Remote, &opts);
+        assert!(!remote.iter().any(|(k, _)| *k == "headers"));
+        assert!(!remote.iter().any(|(k, _)| *k == "http_proxy"));
+        assert!(!remote.iter().any(|(k, _)| *k == "user_agent"));
     }
 
     /// 走一遍自建的 avformat_open_input 路径：连接被拒绝要变成 demux 错误，
@@ -1015,13 +1282,27 @@ mod tests {
         ));
     }
 
-    /// 位图字幕选了解码线程也出不了字：必须报 not_supported，不能建静默管线
+    /// 位图字幕可选（解码线程走位图路径）；未知字幕编码仍必须拒绝，
+    /// 不能建一条静默不出字的管线。
     #[test]
-    fn resolve_track_rejects_bitmap_subtitle_as_not_supported() {
-        let probes = vec![probe(0, TrackKind::Subtitle, true)];
-        let err = resolve_track(&probes, TrackKind::Subtitle, Some(0)).unwrap_err();
+    fn resolve_track_accepts_bitmap_subtitle_and_rejects_unknown() {
+        let pgs = vec![probe_codec(
+            0,
+            TrackKind::Subtitle,
+            ffmpeg_next::codec::Id::HDMV_PGS_SUBTITLE,
+        )];
+        assert_eq!(
+            resolve_track(&pgs, TrackKind::Subtitle, Some(0)).unwrap(),
+            Some(0)
+        );
+
+        let unknown = vec![probe(0, TrackKind::Subtitle, true)];
+        let err = resolve_track(&unknown, TrackKind::Subtitle, Some(0)).unwrap_err();
         assert!(matches!(err, DylError::NotSupported(_)), "{err}");
-        assert!(err.to_string().contains("text format"), "{err}");
+        assert!(
+            err.to_string().contains("supported subtitle format"),
+            "{err}"
+        );
     }
 
     /// 文本字幕（ASS/SSA/SRT）是唯一切得动的字幕轨

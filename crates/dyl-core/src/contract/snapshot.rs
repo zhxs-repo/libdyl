@@ -76,12 +76,27 @@ pub struct TrackInfo {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VideoStreamInfo {
-    /// 显示宽度（像素宽高比 SAR 已应用）
+    /// 显示宽度（SAR 已应用，旋转 90/270 时已与高度对调）
     pub width: u32,
-    /// 显示高度（SAR 已应用；当前恒等于编码高度）
+    /// 显示高度（SAR 已应用，旋转 90/270 时已与宽度对调）
     pub height: u32,
     pub codec: String,
     pub fps: f64,
+    /// 容器 display matrix 的顺时针旋转角：0 / 90 / 180 / 270
+    ///
+    /// `width`/`height` **已经**是旋转后的尺寸；客户端自己画纹理时才需要这个
+    /// 值，直接把 Rust 侧渲染结果贴上去的客户端可以忽略。
+    pub rotation: u16,
+    /// 与旋转叠加的镜像轴；`null` 表示无镜像
+    pub mirror: Option<MirrorAxis>,
+}
+
+/// 显示矩阵里的镜像轴
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MirrorAxis {
+    Horizontal,
+    Vertical,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

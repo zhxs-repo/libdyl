@@ -1,9 +1,9 @@
 {
   "schema": 1,
-  "abi": { "major": 0, "minor": 8, "patch": 0 },
+  "abi": { "major": 0, "minor": 9, "patch": 0 },
   "platform": "linux",
   "gpu_backends": ["vulkan", "gles"],
-  "protocols": ["http", "https"],
+  "protocols": ["http", "https", "ftp", "sftp", "smb", "rtsp", "rtmp", "rtmps", "tcp", "udp", "srt"],
   "presentation": {
     "external_surface": true,
     "texture_sharing": false,
@@ -15,7 +15,7 @@
   "features": {
     "video_codecs": ["h264", "h265", "av1"],
     "audio_codecs": ["aac", "flac"],
-    "subtitle_formats": ["srt", "ass", "ssa"],
+    "subtitle_formats": ["srt", "ass", "ssa", "vtt"],
     "embedded_ass_styling": true,
     "track_switching": true,
     "hw_decode": false,

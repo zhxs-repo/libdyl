@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use super::{CommandOp, DecodeMode, SeekMode, SyncConfig, TrackKind, SCHEMA_VERSION};
@@ -48,6 +50,19 @@ impl CommandEnvelope {
 pub enum Command {
     LoadFile {
         url: String,
+        /// 附加 HTTP 请求头（ABI 0.9.0），只对 `http(s)` 来源生效。
+        ///
+        /// 名字大小写不敏感，同名后者覆盖前者。值里不允许 CR/LF（否则等于让
+        /// 调用方注入任意请求头），条数与总字节有上限；违规同步
+        /// `invalid_argument`。`User-Agent` / `Referer` 会映射到 FFmpeg 的专用
+        /// 选项，其余拼进自定义头。整份头随本次加载保存，seek/切轨重开时沿用。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        headers: Option<BTreeMap<String, String>>,
+        /// 显式 HTTP 代理（ABI 0.9.0），`http://host:port`。
+        ///
+        /// `None` 时沿用 FFmpeg 默认的 `http_proxy` 环境变量。同样只对 `http(s)` 生效。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proxy: Option<String>,
     },
     Play,
     Pause,
@@ -135,6 +150,32 @@ pub enum Command {
 }
 
 impl Command {
+    /// 不带请求头/代理的 `load_file`。
+    ///
+    /// 构造器而不是结构体字面量：`LoadFile` 的可选字段每加一次都要改遍所有调用点，
+    /// 而绝大多数调用点只关心 URL。
+    pub fn load_file(url: impl Into<String>) -> Self {
+        Self::LoadFile {
+            url: url.into(),
+            headers: None,
+            proxy: None,
+        }
+    }
+
+    /// 带 HTTP 请求头/代理的 `load_file`（ABI 0.9.0）。参数原样进入契约，
+    /// 合法性由 `dyl-ffmpeg` 在同步校验阶段判定。
+    pub fn load_file_with(
+        url: impl Into<String>,
+        headers: Option<BTreeMap<String, String>>,
+        proxy: Option<String>,
+    ) -> Self {
+        Self::LoadFile {
+            url: url.into(),
+            headers,
+            proxy,
+        }
+    }
+
     pub const fn op(&self) -> CommandOp {
         match self {
             Self::LoadFile { .. } => CommandOp::LoadFile,

@@ -6,8 +6,8 @@
 use std::sync::Arc;
 
 use dyl_core::contract::{
-    AudioStreamInfo, CommandOp, DecodeMode, MediaInfo, TrackInfo, TrackKind as ContractTrackKind,
-    VideoStreamInfo,
+    AudioStreamInfo, CommandOp, DecodeMode, MediaInfo, MirrorAxis, TrackInfo,
+    TrackKind as ContractTrackKind, VideoStreamInfo,
 };
 use dyl_core::{AudioInfo, VideoInfo};
 use dyl_ffmpeg::{
@@ -38,6 +38,8 @@ pub(crate) struct LoadJob {
     pub request_id: u64,
     pub op: CommandOp,
     pub source: String,
+    /// 本次加载的请求头/代理；重开管线时由控制线程原样带回来
+    pub source_options: dyl_ffmpeg::SourceOptions,
     pub purpose: LoadPurpose,
     pub session: u64,
     /// 重开时用哪几条轨。全 `None` 即自动选轨；切轨必须把不想换的那几条显式带上，
@@ -133,7 +135,12 @@ fn build(shared: &Arc<EngineShared>, job: &LoadJob) -> Result<LoadReady, EngineE
     pipeline.pause();
 
     let mut demuxer = FfmpegDemuxer::new();
-    demuxer.open(&job.source, &job.selection, pipeline.shutdown.clone())?;
+    demuxer.open_with(
+        &job.source,
+        &job.selection,
+        pipeline.shutdown.clone(),
+        &job.source_options,
+    )?;
     let info = demuxer
         .info()
         .cloned()
@@ -158,12 +165,14 @@ fn build(shared: &Arc<EngineShared>, job: &LoadJob) -> Result<LoadReady, EngineE
     };
     let duration_ms = (duration_secs * 1000.0).round() as u64;
     let video_info = info.video_stream_index.map(|_| VideoInfo {
-        // 显示尺寸（SAR 已应用）：客户端拿 width/height 算宽高比时应当得到
-        // 真实显示比例，而不是非方形像素流的编码尺寸
+        // 显示尺寸（SAR 已应用、旋转已交换宽高）：客户端拿 width/height 算宽高比
+        // 时应当得到真实显示比例，而不是编码尺寸或躺倒的横向比例
         width: info.display_width,
         height: info.display_height,
         codec: video_codec_name(info.video_codec_id).to_string(),
         fps: info.fps,
+        rotation: info.orientation.rotation,
+        mirror: mirror_axis(info.orientation.mirror),
     });
     let audio_info = info.audio_stream_index.map(|_| AudioInfo {
         codec: audio_codec_name(info.audio_codec_id).to_string(),
@@ -217,6 +226,15 @@ fn build(shared: &Arc<EngineShared>, job: &LoadJob) -> Result<LoadReady, EngineE
     })
 }
 
+/// 容器方向里的镜像轴映射到契约词汇；`None` 就是没有镜像
+fn mirror_axis(mirror: dyl_ffmpeg::Mirror) -> Option<MirrorAxis> {
+    match mirror {
+        dyl_ffmpeg::Mirror::None => None,
+        dyl_ffmpeg::Mirror::Horizontal => Some(MirrorAxis::Horizontal),
+        dyl_ffmpeg::Mirror::Vertical => Some(MirrorAxis::Vertical),
+    }
+}
+
 fn build_media(info: &dyl_ffmpeg::MediaInfo) -> MediaInfo {
     MediaInfo {
         video: info.video_stream_index.map(|_| VideoStreamInfo {
@@ -227,6 +245,8 @@ fn build_media(info: &dyl_ffmpeg::MediaInfo) -> MediaInfo {
             height: info.display_height,
             codec: video_codec_name(info.video_codec_id).to_string(),
             fps: info.fps,
+            rotation: info.orientation.rotation,
+            mirror: mirror_axis(info.orientation.mirror),
         }),
         audio: info.audio_stream_index.map(|_| AudioStreamInfo {
             codec: audio_codec_name(info.audio_codec_id).to_string(),

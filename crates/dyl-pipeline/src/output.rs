@@ -612,6 +612,7 @@ mod tests {
             height: 2,
             display_width: 2,
             display_height: 2,
+            orientation: Default::default(),
             format: dyl_ffmpeg::PixelFormat::Yuv420p,
             color_space: dyl_ffmpeg::ColorSpace::Unspecified,
             color_primaries: dyl_ffmpeg::ColorPrimaries::Unspecified,

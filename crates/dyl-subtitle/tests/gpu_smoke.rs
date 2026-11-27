@@ -3,7 +3,9 @@
 //! 无可用 GPU / 字体时软跳过。
 
 use dyl_render::{Overlay, OverlayArea};
-use dyl_subtitle::{load_system_font, AssEvent, AssParser, SubtitleConfig, SubtitleEngine};
+use dyl_subtitle::{
+    load_system_font, AssEvent, AssParser, BitmapCue, SubtitleConfig, SubtitleEngine,
+};
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const W: u32 = 320;
@@ -75,12 +77,6 @@ fn engine_with_ass(src: &str) -> Option<SubtitleEngine> {
 /// 渲染一帧到离屏纹理，返回 (非零 alpha 像素数, 最左非零像素 x 坐标)
 fn render_frame(engine: &mut SubtitleEngine, gpu: &Gpu, pts: f64) -> (usize, Option<u32>) {
     engine.update(pts);
-    let dbg_text = engine.shared_state().lock().current_text.clone();
-    assert!(
-        !dbg_text.is_empty() || pts > 5.5,
-        "no active items at pts={pts}"
-    );
-
     let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("smoke_target"),
         size: wgpu::Extent3d {
@@ -167,6 +163,34 @@ fn render_frame(engine: &mut SubtitleEngine, gpu: &Gpu, pts: f64) -> (usize, Opt
     drop(data);
     buffer.unmap();
     (painted, min_x)
+}
+
+#[test]
+fn gpu_smoke_bitmap_cue() {
+    let Some(gpu) = try_gpu() else { return };
+    let mut engine = SubtitleEngine::new(SubtitleConfig::default());
+    let rgba = [255u8, 0, 0, 255].repeat(40 * 30);
+    engine.append_bitmap_cues(vec![BitmapCue::new(
+        1.0,
+        f64::INFINITY,
+        (W, H),
+        10,
+        20,
+        40,
+        30,
+        rgba,
+    )]);
+
+    let (painted, min_x) = render_frame(&mut engine, &gpu, 2.0);
+    assert!(
+        painted >= 40 * 30 / 2,
+        "expected most of a 40x30 quad, got {painted}"
+    );
+    assert_eq!(min_x, Some(10), "bitmap must land at its canvas x");
+
+    engine.clear_bitmap_cues();
+    let (painted, _) = render_frame(&mut engine, &gpu, 3.0);
+    assert_eq!(painted, 0, "cleared bitmap must not paint");
 }
 
 #[test]

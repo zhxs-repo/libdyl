@@ -132,9 +132,12 @@ pub struct FrameCompositor {
     color_params: wgpu::Buffer,
     video_width: u32,
     video_height: u32,
-    /// 显示尺寸（SAR 已应用）；几何与叠加层用这份，纹理仍按编码尺寸
+    /// 显示尺寸（SAR 已应用、旋转已交换宽高）；几何与叠加层用这份，纹理仍按编码尺寸
     display_width: u32,
     display_height: u32,
+    /// 当前帧是否旋转了 90/270：此时编码尺寸与画面矩形不同轴，放大链路
+    /// （FSR/SGSR）的中间纹理按编码尺寸分配，会把画面拉变形，必须跳过
+    swaps_axes: bool,
     pending_frames: FrameQueue,
     last_frame: Option<Arc<VideoFrame>>,
     overlay_stack: OverlayStack,
@@ -218,6 +221,7 @@ impl FrameCompositor {
             video_height: 0,
             display_width: 0,
             display_height: 0,
+            swaps_axes: false,
             pending_frames: FrameQueue::new(),
             last_frame: None,
             overlay_stack: OverlayStack::new(),
@@ -441,6 +445,7 @@ impl FrameCompositor {
         let (display_width, display_height) = frame_display_size(frame);
         self.display_width = display_width;
         self.display_height = display_height;
+        self.swaps_axes = frame.orientation.swaps_axes();
 
         // 矩阵系数与量程每帧更新：写错是画质错误而不是抖动
         self.queue
@@ -699,7 +704,10 @@ impl FrameCompositor {
     ) {
         let rect = area.video_rect;
         // 放大到 1.15 倍以上才值得多跑两趟全屏 pass；1:1 与缩小仍走原路径
-        let upscale = self.upscale.upscaler != crate::upscale::Upscaler::Off
+        // 旋转 90/270 时编码帧与画面矩形不同轴：放大链路的中间纹理按编码尺寸
+        // 分配，继续走会把画面拉扁。宁可这一帧不放大，也不能画错。
+        let upscale = !self.swaps_axes
+            && self.upscale.upscaler != crate::upscale::Upscaler::Off
             && crate::upscale::should_upscale(
                 (self.video_width, self.video_height),
                 (rect.2 as u32, rect.3 as u32),
@@ -815,6 +823,7 @@ mod tests {
             height: 2,
             display_width: 2,
             display_height: 2,
+            orientation: Default::default(),
             format: PixelFormat::Nv12,
             color_space: ColorSpace::Unspecified,
             color_primaries: ColorPrimaries::Unspecified,

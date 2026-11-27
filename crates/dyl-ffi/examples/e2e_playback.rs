@@ -106,9 +106,7 @@ fn main() {
     // ================================================================
     println!("\n--- Step 1: Load File ---");
     let request_id = engine
-        .command(CommandEnvelope::new(Command::LoadFile {
-            url: video_path.clone(),
-        }))
+        .command(CommandEnvelope::new(Command::load_file(video_path.clone())))
         .expect("load_file must be accepted");
     let mut file_loaded: Option<FileLoaded> = None;
     let completed = wait_completion(&events, request_id, |event| {

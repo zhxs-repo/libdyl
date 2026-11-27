@@ -40,7 +40,7 @@ pub const ATTACH_BEFORE_LOAD: bool = true;
 pub fn capabilities() -> Capabilities {
     Capabilities {
         schema: SCHEMA_VERSION,
-        abi: AbiVersion::V0_8_0,
+        abi: AbiVersion::V0_9_0,
         platform: std::env::consts::OS.to_string(),
         gpu_backends: dyl_render::capabilities::gpu_backends(),
         protocols: dyl_ffmpeg::capabilities::source_protocols(),
@@ -80,7 +80,7 @@ mod tests {
     fn assembled_values_come_from_the_implementing_crates() {
         let caps = capabilities();
         assert_eq!(caps.schema, SCHEMA_VERSION);
-        assert_eq!(caps.abi, AbiVersion::V0_8_0);
+        assert_eq!(caps.abi, AbiVersion::V0_9_0);
         assert_eq!(caps.platform, std::env::consts::OS);
 
         assert_eq!(caps.gpu_backends, dyl_render::capabilities::gpu_backends());
@@ -130,10 +130,31 @@ mod tests {
         // https 只能在本构建的 FFmpeg 带 TLS 时声明（Android 静态构建没有）
         assert_eq!(
             caps.protocols.iter().any(|p| p == "https"),
-            dyl_ffmpeg::capabilities::protocol_available("https"),
+            dyl_ffmpeg::capabilities::protocol_supported("https"),
             "{:?}",
             caps.protocols
         );
+
+        // 能力表就是放行依据：表里的每个 scheme 都要真的过得了 classify，
+        // 表外的危险伪协议（file/concat/subfile/cache）必须仍然被拒。
+        for protocol in &caps.protocols {
+            assert!(
+                dyl_ffmpeg::capabilities::ACCEPTED_SOURCE_PROTOCOLS.contains(&protocol.as_str()),
+                "{protocol} 不在产品清单里，能力表不能自造放行"
+            );
+            let url = format!("{protocol}://example.com/x");
+            assert!(
+                dyl_ffmpeg::classify_source(&url).is_ok(),
+                "{protocol} 进了能力表，classify 却拒绝它"
+            );
+        }
+        for dangerous in ["file", "concat", "subfile", "cache", "data"] {
+            assert!(
+                !caps.protocols.iter().any(|p| p == dangerous),
+                "{dangerous} 能读写本地任意路径，绝不能出现在能力表里"
+            );
+            assert!(dyl_ffmpeg::classify_source(&format!("{dangerous}://x")).is_err());
+        }
     }
 
     #[test]

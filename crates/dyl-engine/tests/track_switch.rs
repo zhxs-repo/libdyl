@@ -116,9 +116,7 @@ fn load_and_play(
     let request_id = engine
         .command(CommandEnvelope::with_request_id(
             1,
-            Command::LoadFile {
-                url: asset_url(asset),
-            },
+            Command::load_file(asset_url(asset)),
         ))
         .expect("load_file is accepted");
     let deadline = Instant::now() + WAIT;

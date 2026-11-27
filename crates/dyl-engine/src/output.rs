@@ -272,6 +272,7 @@ mod tests {
             height: 2,
             display_width: 2,
             display_height: 2,
+            orientation: Default::default(),
             format: PixelFormat::Nv12,
             color_space: ColorSpace::Unspecified,
             color_primaries: ColorPrimaries::Unspecified,

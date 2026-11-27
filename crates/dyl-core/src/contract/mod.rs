@@ -24,9 +24,9 @@ pub use event::{
 };
 pub use matrix::{MatrixCell, MatrixStatus, RejectSpec, SameTarget, StateMatrix, TransitionTarget};
 pub use snapshot::{
-    AbLoop, AudioStreamInfo, Chapter, DanmakuSnapshot, DecodeSnapshot, MediaInfo, Snapshot,
-    SnapshotError, StatsSnapshot, SubtitleSnapshot, SurfaceSnapshot, SyncConfig, TrackInfo,
-    TrackKind, VideoStreamInfo,
+    AbLoop, AudioStreamInfo, Chapter, DanmakuSnapshot, DecodeSnapshot, MediaInfo, MirrorAxis,
+    Snapshot, SnapshotError, StatsSnapshot, SubtitleSnapshot, SurfaceSnapshot, SyncConfig,
+    TrackInfo, TrackKind, VideoStreamInfo,
 };
 pub use surface::SurfaceDescriptor;
 

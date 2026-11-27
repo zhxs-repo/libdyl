@@ -88,9 +88,7 @@ fn main() {
     engine
         .command(CommandEnvelope::with_request_id(
             3,
-            Command::LoadFile {
-                url: "C:\\nonexistent\\path\\dyl_smoke.mp4".into(),
-            },
+            Command::load_file("C:\\nonexistent\\path\\dyl_smoke.mp4"),
         ))
         .expect("load_file passes synchronous validation");
 

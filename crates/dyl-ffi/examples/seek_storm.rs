@@ -200,9 +200,7 @@ fn main() {
     // ── 加载 ────────────────────────────────────────────────────────
     println!("\n--- Load ---");
     let load_id = engine
-        .command(CommandEnvelope::new(Command::LoadFile {
-            url: video_path.clone(),
-        }))
+        .command(CommandEnvelope::new(Command::load_file(video_path.clone())))
         .expect("load_file must be accepted");
     let load_status = wait_completion(&events, load_id);
     if load_status != CommandStatus::Ok {

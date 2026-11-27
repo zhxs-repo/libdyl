@@ -23,6 +23,13 @@
 
 set -e
 
+# configure's sanity test writes a script under $TMPDIR and executes it. A Windows
+# TEMP (C://Users//...) reaches chmod/sh with the backslashes eaten, so the check
+# fails with "C:Userszhxs...". Force a POSIX-path temp dir inside the repo.
+BUILD_TMP="${BUILD_TMP:-$PWD/target/.build-tmp}"
+mkdir -p "$BUILD_TMP"
+export TMPDIR="$BUILD_TMP"
+
 API="${ANDROID_API:-26}"
 ARCH=aarch64
 
@@ -33,6 +40,25 @@ HOST_BIN="$NDK/prebuilt/windows-x86_64/bin"
 
 SRC="${FFMPEG_SRC:-D:/Devs/tmp/ffmpeg-7.1.1}"
 PREFIX="${FFMPEG_PREFIX:-D:/Devs/github/dyl-player/libdyl/third_party/ffmpeg-android/arm64}"
+MBEDTLS_PREFIX="${MBEDTLS_PREFIX:-D:/Devs/github/dyl-player/libdyl/third_party/mbedtls-android/arm64}"
+PKG_CONFIG_BIN="${PKG_CONFIG_BIN:-D:/Devs/vcpkg/downloads/tools/msys2/3e71d1f8e22ab23f/mingw64/bin/pkg-config.exe}"
+
+# TLS: `--disable-autodetect` means nothing is picked up implicitly, so mbedTLS
+# has to be requested explicitly. Without it https:// is not a usable scheme on
+# Android and `capabilities.protocols` only reports http (the kernel refuses
+# https up front instead of failing at open time).
+if [ -d "$MBEDTLS_PREFIX/lib" ] && [ -d "$MBEDTLS_PREFIX/include/mbedtls" ]; then
+    # mbedTLS 3.x is Apache-2.0: FFmpeg refuses to link it into an LGPLv2.1 build
+    # and asks for --enable-version3 explicitly. That upgrades the FFmpeg libs to
+    # LGPLv3 -- a licensing decision, not a technical one, so it is stated here.
+    TLS_ARGS="--enable-mbedtls --enable-version3 --pkg-config=$PKG_CONFIG_BIN"
+    export PKG_CONFIG_PATH="$MBEDTLS_PREFIX/lib/pkgconfig"
+    export PKG_CONFIG_LIBDIR="$MBEDTLS_PREFIX/lib/pkgconfig"
+    TLS_STATUS="mbedTLS 3.x ($MBEDTLS_PREFIX), FFmpeg licence -> LGPLv3"
+else
+    TLS_ARGS=""
+    TLS_STATUS="none -- https will be unavailable (run scripts/build_mbedtls_android.sh first)"
+fi
 
 # Host compiler, used only by configure for its own C11 feature probes
 # (--disable-programs means no host binaries actually get built).
@@ -85,6 +111,7 @@ echo "==> Source   : $SRC"
 echo "==> Prefix   : $PREFIX"
 echo "==> Host CC  : $HOSTCC (wrapping $HOSTCC_BIN)"
 echo "==> Jobs     : $JOBS"
+echo "==> TLS      : $TLS_STATUS"
 
 cd "$SRC"
 
@@ -96,8 +123,9 @@ cd "$SRC"
 # case in its --toolchain switch (only `clang-*` sanitizer variants, msvc, gcov, ...),
 # `--toolchain=llvm` only exists from FFmpeg 8 on, and the NDK dropped GNU binutils
 # back in r23 -- so the llvm binutils have to be named one by one.
-# --disable-autodetect keeps the dependency set at "libc only" (no zlib, no iconv,
-#   no TLS stack), which keeps the static link from dragging in more system libs.
+# --disable-autodetect keeps the dependency set at "libc + mbedTLS" (no zlib, no
+#   iconv), which keeps the static link from dragging in more system libs. TLS is
+#   opted in explicitly through $TLS_ARGS when the mbedTLS prefix exists.
 # --disable-encoders: dyl only demuxes and decodes (no encoder is referenced
 #   anywhere in crates/), and dropping the encoders removes a large chunk of
 #   libavcodec -- including the native Opus encoder that Android cannot load.
@@ -124,7 +152,8 @@ cd "$SRC"
     --disable-autodetect \
     --disable-encoders \
     --disable-debug \
-    --enable-stripping
+    --enable-stripping \
+    $TLS_ARGS
 
 # Rewrite the archive rule in ffbuild/library.mak so the object list travels via
 # a response file instead of the command line. See the note next to AR above.

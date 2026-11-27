@@ -303,11 +303,13 @@ fn select_track_video_is_rejected_synchronously_and_other_kinds_need_media() {
 fn unsupported_source_scheme_is_rejected_synchronously() {
     let handle = TestHandle::new();
 
+    // `foo://` 永远不在放行清单里；rtmp/ftp/smb 是否接受取决于本构建编了哪些协议，
+    // 不能用它们做「必然被拒」的断言。
     let rejected =
-        handle.command(r#"{"schema":1,"op":"load_file","url":"rtmp://example.com/live"}"#);
+        handle.command(r#"{"schema":1,"op":"load_file","url":"foo://example.com/live"}"#);
     assert_eq!(
         rejected, -9,
-        "rtmp 不在 protocols 里，必须同步 not_supported"
+        "foo 不在 protocols 里，必须同步 not_supported"
     );
     assert!(handle.poll().is_none(), "同步拒绝不得产生任何事件");
     assert_eq!(
@@ -315,6 +317,12 @@ fn unsupported_source_scheme_is_rejected_synchronously() {
         dyl_core::contract::PlayerState::Idle,
         "同步拒绝不得改状态"
     );
+
+    // 请求头里的 CRLF 是注入面：同步 invalid_argument，不发请求
+    let rejected = handle.command(
+        r#"{"schema":1,"op":"load_file","url":"http://127.0.0.1:9/a.mp4","headers":{"X-A":"1\r\nX-B: 2"}}"#,
+    );
+    assert_eq!(rejected, -1, "CRLF 注入必须同步 invalid_argument");
 
     // 空 URL 仍是 invalid_argument 的优先级更高的一类
     let rejected = handle.command(r#"{"schema":1,"op":"load_file","url":"  "}"#);

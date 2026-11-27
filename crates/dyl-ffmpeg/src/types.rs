@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::orientation::Orientation;
+
 /// 像素格式
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PixelFormat {
@@ -63,6 +65,16 @@ pub enum VideoCodecId {
     H265,
     Vp9,
     Av1,
+    Mpeg2,
+    Vc1,
+    Wmv3,
+    Vp8,
+    Mpeg4,
+    H263,
+    Mjpeg,
+    Dv,
+    ProRes,
+    Theora,
     Unknown,
 }
 
@@ -75,6 +87,16 @@ impl From<ffmpeg_next::codec::Id> for VideoCodecId {
             ffmpeg_next::codec::Id::HEVC => VideoCodecId::H265,
             ffmpeg_next::codec::Id::VP9 => VideoCodecId::Vp9,
             ffmpeg_next::codec::Id::AV1 => VideoCodecId::Av1,
+            ffmpeg_next::codec::Id::MPEG2VIDEO => VideoCodecId::Mpeg2,
+            ffmpeg_next::codec::Id::VC1 => VideoCodecId::Vc1,
+            ffmpeg_next::codec::Id::WMV3 => VideoCodecId::Wmv3,
+            ffmpeg_next::codec::Id::VP8 => VideoCodecId::Vp8,
+            ffmpeg_next::codec::Id::MPEG4 => VideoCodecId::Mpeg4,
+            ffmpeg_next::codec::Id::H263 => VideoCodecId::H263,
+            ffmpeg_next::codec::Id::MJPEG => VideoCodecId::Mjpeg,
+            ffmpeg_next::codec::Id::DVVIDEO => VideoCodecId::Dv,
+            ffmpeg_next::codec::Id::PRORES => VideoCodecId::ProRes,
+            ffmpeg_next::codec::Id::THEORA => VideoCodecId::Theora,
             _ => VideoCodecId::Unknown,
         }
     }
@@ -87,6 +109,16 @@ impl From<VideoCodecId> for ffmpeg_next::codec::Id {
             VideoCodecId::H265 => ffmpeg_next::codec::Id::HEVC,
             VideoCodecId::Vp9 => ffmpeg_next::codec::Id::VP9,
             VideoCodecId::Av1 => ffmpeg_next::codec::Id::AV1,
+            VideoCodecId::Mpeg2 => ffmpeg_next::codec::Id::MPEG2VIDEO,
+            VideoCodecId::Vc1 => ffmpeg_next::codec::Id::VC1,
+            VideoCodecId::Wmv3 => ffmpeg_next::codec::Id::WMV3,
+            VideoCodecId::Vp8 => ffmpeg_next::codec::Id::VP8,
+            VideoCodecId::Mpeg4 => ffmpeg_next::codec::Id::MPEG4,
+            VideoCodecId::H263 => ffmpeg_next::codec::Id::H263,
+            VideoCodecId::Mjpeg => ffmpeg_next::codec::Id::MJPEG,
+            VideoCodecId::Dv => ffmpeg_next::codec::Id::DVVIDEO,
+            VideoCodecId::ProRes => ffmpeg_next::codec::Id::PRORES,
+            VideoCodecId::Theora => ffmpeg_next::codec::Id::THEORA,
             VideoCodecId::Unknown => ffmpeg_next::codec::Id::None,
         }
     }
@@ -100,6 +132,16 @@ impl VideoCodecId {
             VideoCodecId::H265 => "h265",
             VideoCodecId::Vp9 => "vp9",
             VideoCodecId::Av1 => "av1",
+            VideoCodecId::Mpeg2 => "mpeg2video",
+            VideoCodecId::Vc1 => "vc1",
+            VideoCodecId::Wmv3 => "wmv3",
+            VideoCodecId::Vp8 => "vp8",
+            VideoCodecId::Mpeg4 => "mpeg4",
+            VideoCodecId::H263 => "h263",
+            VideoCodecId::Mjpeg => "mjpeg",
+            VideoCodecId::Dv => "dv",
+            VideoCodecId::ProRes => "prores",
+            VideoCodecId::Theora => "theora",
             VideoCodecId::Unknown => "unknown",
         }
     }
@@ -112,6 +154,18 @@ pub enum AudioCodecId {
     Mp3,
     Opus,
     Flac,
+    Mp2,
+    Ac3,
+    Eac3,
+    Dts,
+    TrueHd,
+    Vorbis,
+    WmaV2,
+    Alac,
+    Ape,
+    PcmS16Le,
+    PcmS24Le,
+    PcmF32Le,
     Unknown,
 }
 
@@ -122,6 +176,18 @@ impl From<ffmpeg_next::codec::Id> for AudioCodecId {
             ffmpeg_next::codec::Id::MP3 => AudioCodecId::Mp3,
             ffmpeg_next::codec::Id::OPUS => AudioCodecId::Opus,
             ffmpeg_next::codec::Id::FLAC => AudioCodecId::Flac,
+            ffmpeg_next::codec::Id::MP2 => AudioCodecId::Mp2,
+            ffmpeg_next::codec::Id::AC3 => AudioCodecId::Ac3,
+            ffmpeg_next::codec::Id::EAC3 => AudioCodecId::Eac3,
+            ffmpeg_next::codec::Id::DTS => AudioCodecId::Dts,
+            ffmpeg_next::codec::Id::TRUEHD => AudioCodecId::TrueHd,
+            ffmpeg_next::codec::Id::VORBIS => AudioCodecId::Vorbis,
+            ffmpeg_next::codec::Id::WMAV2 => AudioCodecId::WmaV2,
+            ffmpeg_next::codec::Id::ALAC => AudioCodecId::Alac,
+            ffmpeg_next::codec::Id::APE => AudioCodecId::Ape,
+            ffmpeg_next::codec::Id::PCM_S16LE => AudioCodecId::PcmS16Le,
+            ffmpeg_next::codec::Id::PCM_S24LE => AudioCodecId::PcmS24Le,
+            ffmpeg_next::codec::Id::PCM_F32LE => AudioCodecId::PcmF32Le,
             _ => AudioCodecId::Unknown,
         }
     }
@@ -134,6 +200,18 @@ impl From<AudioCodecId> for ffmpeg_next::codec::Id {
             AudioCodecId::Mp3 => ffmpeg_next::codec::Id::MP3,
             AudioCodecId::Opus => ffmpeg_next::codec::Id::OPUS,
             AudioCodecId::Flac => ffmpeg_next::codec::Id::FLAC,
+            AudioCodecId::Mp2 => ffmpeg_next::codec::Id::MP2,
+            AudioCodecId::Ac3 => ffmpeg_next::codec::Id::AC3,
+            AudioCodecId::Eac3 => ffmpeg_next::codec::Id::EAC3,
+            AudioCodecId::Dts => ffmpeg_next::codec::Id::DTS,
+            AudioCodecId::TrueHd => ffmpeg_next::codec::Id::TRUEHD,
+            AudioCodecId::Vorbis => ffmpeg_next::codec::Id::VORBIS,
+            AudioCodecId::WmaV2 => ffmpeg_next::codec::Id::WMAV2,
+            AudioCodecId::Alac => ffmpeg_next::codec::Id::ALAC,
+            AudioCodecId::Ape => ffmpeg_next::codec::Id::APE,
+            AudioCodecId::PcmS16Le => ffmpeg_next::codec::Id::PCM_S16LE,
+            AudioCodecId::PcmS24Le => ffmpeg_next::codec::Id::PCM_S24LE,
+            AudioCodecId::PcmF32Le => ffmpeg_next::codec::Id::PCM_F32LE,
             AudioCodecId::Unknown => ffmpeg_next::codec::Id::None,
         }
     }
@@ -147,6 +225,18 @@ impl AudioCodecId {
             AudioCodecId::Mp3 => "mp3",
             AudioCodecId::Opus => "opus",
             AudioCodecId::Flac => "flac",
+            AudioCodecId::Mp2 => "mp2",
+            AudioCodecId::Ac3 => "ac3",
+            AudioCodecId::Eac3 => "eac3",
+            AudioCodecId::Dts => "dts",
+            AudioCodecId::TrueHd => "truehd",
+            AudioCodecId::Vorbis => "vorbis",
+            AudioCodecId::WmaV2 => "wmav2",
+            AudioCodecId::Alac => "alac",
+            AudioCodecId::Ape => "ape",
+            AudioCodecId::PcmS16Le => "pcm_s16le",
+            AudioCodecId::PcmS24Le => "pcm_s24le",
+            AudioCodecId::PcmF32Le => "pcm_f32le",
             AudioCodecId::Unknown => "unknown",
         }
     }
@@ -397,8 +487,10 @@ pub struct VideoFrame {
     pub height: u32,
     /// 显示宽度（编码宽度 × SAR）；渲染几何必须用它，而不是 `width`
     pub display_width: u32,
-    /// 显示高度（当前恒等于编码高度）
+    /// 显示高度（按 SAR 缩放后再按方向交换宽高）
     pub display_height: u32,
+    /// 容器声明的显示方向（旋转 + 镜像）；未声明时为恒等
+    pub orientation: Orientation,
     /// 像素格式
     pub format: PixelFormat,
     /// Y′CbCr 矩阵系数（未标注为 `Unspecified`）
@@ -463,6 +555,14 @@ pub enum SubtitleCodecId {
     Ass,
     /// SSA（ASS v4.0 前身，对话行字段布局相同）
     Ssa,
+    /// Blu-ray PGS（位图，当前只做识别与展示，不可选）
+    Pgs,
+    /// DVD VobSub（位图）
+    DvdSub,
+    /// DVB 图文电视字幕（位图）
+    DvbSub,
+    /// XSUB（DivX 位图字幕）
+    Xsub,
     /// 其他 / 未知
     Unknown,
 }
@@ -474,6 +574,10 @@ impl From<ffmpeg_next::codec::Id> for SubtitleCodecId {
             ffmpeg_next::codec::Id::MOV_TEXT => SubtitleCodecId::MovText,
             ffmpeg_next::codec::Id::ASS => SubtitleCodecId::Ass,
             ffmpeg_next::codec::Id::SSA => SubtitleCodecId::Ssa,
+            ffmpeg_next::codec::Id::HDMV_PGS_SUBTITLE => SubtitleCodecId::Pgs,
+            ffmpeg_next::codec::Id::DVD_SUBTITLE => SubtitleCodecId::DvdSub,
+            ffmpeg_next::codec::Id::DVB_SUBTITLE => SubtitleCodecId::DvbSub,
+            ffmpeg_next::codec::Id::XSUB => SubtitleCodecId::Xsub,
             _ => SubtitleCodecId::Unknown,
         }
     }
@@ -487,13 +591,38 @@ impl SubtitleCodecId {
             SubtitleCodecId::MovText => "mov_text",
             SubtitleCodecId::Ass => "ass",
             SubtitleCodecId::Ssa => "ssa",
+            SubtitleCodecId::Pgs => "hdmv_pgs_subtitle",
+            SubtitleCodecId::DvdSub => "dvd_subtitle",
+            SubtitleCodecId::DvbSub => "dvb_subtitle",
+            SubtitleCodecId::Xsub => "xsub",
             SubtitleCodecId::Unknown => "unknown",
         }
     }
 
-    /// 内核只做文本字幕；PGS/DVB 之类位图轨选了解码线程也出不了字
+    /// 内核只做文本字幕；PGS/DVB 之类位图轨选了解码线程也出不了字。
+    ///
+    /// 位图编码现在能报出名字（供客户端解释“为什么这条轨不可选”），但**不是**
+    /// 文本，必须显式排除 —— 曾经这里写的是 `!= Unknown`，新增位图变体后会把
+    /// 它们误放进解码路径。
     pub fn is_text(self) -> bool {
-        !matches!(self, SubtitleCodecId::Unknown)
+        matches!(
+            self,
+            SubtitleCodecId::SubRip
+                | SubtitleCodecId::MovText
+                | SubtitleCodecId::Ass
+                | SubtitleCodecId::Ssa
+        )
+    }
+
+    /// 位图字幕：能解码成 RGBA 位图，走 overlay 纹理路径，不经过文字排版。
+    pub fn is_bitmap(self) -> bool {
+        matches!(
+            self,
+            SubtitleCodecId::Pgs
+                | SubtitleCodecId::DvdSub
+                | SubtitleCodecId::DvbSub
+                | SubtitleCodecId::Xsub
+        )
     }
 
     /// 对话行带 ASS 字段布局（`Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text`）
@@ -527,6 +656,17 @@ pub struct StreamTrack {
     pub selected: bool,
 }
 
+/// 容器内嵌的字体附件（MKV `Attachment`，常见于字幕组发布的 ASS 作品）。
+///
+/// `name` 只是原始文件名，用于日志与去重；真正决定匹配的是字体内嵌的 family 名，
+/// 由 `dyl-subtitle` 的字体索引解析。字体字节不进入公共快照：它是实现素材，
+/// 不是客户端需要展示的元数据。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmbeddedFont {
+    pub name: String,
+    pub data: Vec<u8>,
+}
+
 /// 媒体文件信息
 #[derive(Debug, Clone)]
 pub struct MediaInfo {
@@ -537,12 +677,17 @@ pub struct MediaInfo {
     pub video_codec_id: Option<VideoCodecId>,
     pub audio_codec_id: Option<AudioCodecId>,
     pub subtitle_codec_id: Option<SubtitleCodecId>,
+    /// 所选字幕流的画布尺寸（PGS/VobSub 的坐标基准）。文本轨或容器未标注时为 0。
+    pub subtitle_width: u32,
+    pub subtitle_height: u32,
     pub width: u32,
     pub height: u32,
     /// 显示宽度（编码宽度 × SAR）；容器信息与快照都报这个尺寸
     pub display_width: u32,
-    /// 显示高度（当前恒等于编码高度）
+    /// 显示高度（按 SAR 缩放后再按方向交换宽高）
     pub display_height: u32,
+    /// 容器声明的显示方向；快照与渲染几何都用它
+    pub orientation: Orientation,
     pub pixel_format: PixelFormat,
     pub fps: f64,
     pub sample_rate: u32,
@@ -827,6 +972,7 @@ mod tests {
             height: 1080,
             display_width: 1920,
             display_height: 1080,
+            orientation: Default::default(),
             format: PixelFormat::Yuv420p,
             color_space: ColorSpace::Bt709,
             color_primaries: ColorPrimaries::Bt709,
@@ -896,6 +1042,7 @@ mod tests {
             height: 240,
             display_width: 320,
             display_height: 240,
+            orientation: Default::default(),
             format: PixelFormat::Yuv420p,
             color_space: ColorSpace::Unspecified,
             color_primaries: ColorPrimaries::Unspecified,
@@ -931,6 +1078,7 @@ mod tests {
             height: 240,
             display_width: 320,
             display_height: 240,
+            orientation: Default::default(),
             format: PixelFormat::Yuv420p,
             color_space: ColorSpace::Unspecified,
             color_primaries: ColorPrimaries::Unspecified,
@@ -989,8 +1137,54 @@ mod tests {
 
     #[test]
     fn test_unknown_codec_fallback() {
-        let id = VideoCodecId::from(ffmpeg_next::codec::Id::MPEG4);
+        let id = VideoCodecId::from(ffmpeg_next::codec::Id::None);
         assert_eq!(id, VideoCodecId::Unknown);
+    }
+
+    /// 常见老片/音乐编码必须报出真实名字，而不是一律 `unknown`：
+    /// 快照、轨道菜单与 issue 诊断都依赖这个词表。
+    #[test]
+    fn common_legacy_codecs_are_named() {
+        for (ffmpeg, label) in [
+            (ffmpeg_next::codec::Id::MPEG2VIDEO, "mpeg2video"),
+            (ffmpeg_next::codec::Id::VC1, "vc1"),
+            (ffmpeg_next::codec::Id::MPEG4, "mpeg4"),
+            (ffmpeg_next::codec::Id::PRORES, "prores"),
+            (ffmpeg_next::codec::Id::DVVIDEO, "dv"),
+            (ffmpeg_next::codec::Id::AC3, "ac3"),
+            (ffmpeg_next::codec::Id::EAC3, "eac3"),
+            (ffmpeg_next::codec::Id::DTS, "dts"),
+            (ffmpeg_next::codec::Id::TRUEHD, "truehd"),
+            (ffmpeg_next::codec::Id::ALAC, "alac"),
+            (ffmpeg_next::codec::Id::PCM_S16LE, "pcm_s16le"),
+        ] {
+            let id = VideoCodecId::from(ffmpeg);
+            let audio = AudioCodecId::from(ffmpeg);
+            let actual = if id == VideoCodecId::Unknown {
+                audio.label()
+            } else {
+                id.label()
+            };
+            assert_eq!(actual, label, "{ffmpeg:?} 的标签不对");
+        }
+    }
+
+    /// 位图字幕能报名字（供 UI 解释不可选原因），但绝不能被当成文本轨。
+    #[test]
+    fn bitmap_subtitle_codecs_are_named_but_not_text() {
+        for (ffmpeg, label) in [
+            (
+                ffmpeg_next::codec::Id::HDMV_PGS_SUBTITLE,
+                "hdmv_pgs_subtitle",
+            ),
+            (ffmpeg_next::codec::Id::DVD_SUBTITLE, "dvd_subtitle"),
+            (ffmpeg_next::codec::Id::DVB_SUBTITLE, "dvb_subtitle"),
+            (ffmpeg_next::codec::Id::XSUB, "xsub"),
+        ] {
+            let id = SubtitleCodecId::from(ffmpeg);
+            assert_eq!(id.label(), label);
+            assert!(!id.is_text(), "{label} 是位图字幕，不能进解码路径");
+        }
     }
 
     fn frame_with(
@@ -1007,6 +1201,7 @@ mod tests {
             height,
             display_width: width,
             display_height: height,
+            orientation: Default::default(),
             format: PixelFormat::Yuv420p,
             color_space: space,
             color_primaries: primaries,

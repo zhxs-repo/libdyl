@@ -8,7 +8,7 @@
 //! engine 的加载线程会调 [`FontLibrary::prepare_system_fonts`] 预热，避免第一次
 //! 光栅化时在渲染线程上花几百毫秒建索引。
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use ab_glyph::{Font, FontArc, FontVec};
 use dyl_render::font_util::{extract_ttc_face, extract_ttc_preferred, CJK_SC_PREFER};
@@ -195,9 +195,22 @@ pub(crate) struct FontLibrary {
     resolved: HashMap<String, Option<FontArc>>,
     /// `resolved` 的插入顺序（FIFO 淘汰）
     order: VecDeque<String>,
+    /// 已装入的内嵌字体（按附件名去重；换文件时整体清空）
+    embedded_names: HashSet<String>,
+    /// 内嵌字体在 `db` 里的 face id，卸载时逐个移除
+    embedded_ids: Vec<fontdb::ID>,
 }
 
 impl FontLibrary {
+    /// 测试用：只建空索引，不扫系统字体，确保命中的只能是内嵌字体。
+    #[cfg(test)]
+    pub(crate) fn with_empty_index() -> Self {
+        Self {
+            db: Some(fontdb::Database::new()),
+            ..Self::default()
+        }
+    }
+
     /// 装入回退字体（TTC 会先按简体中文优先挑一个 face）
     pub fn set_fallback(&mut self, data: Vec<u8>) {
         let owned = match extract_ttc_preferred(&data, CJK_SC_PREFER) {
@@ -219,6 +232,55 @@ impl FontLibrary {
 
     pub fn fallback(&self) -> Option<&FontArc> {
         self.fallback.as_ref()
+    }
+
+    /// 装入容器内嵌字体（MKV `Attachment`）。
+    ///
+    /// `name` 只是附件名，用于日志与同文件重开时去重；匹配仍走字体自身的
+    /// family/PostScript 名。装入后清空 `Fontname` 缓存，让之前回退到系统字体的
+    /// 样式重新解析。
+    pub fn register_embedded_font(&mut self, name: &str, data: Vec<u8>) -> bool {
+        self.prepare_system_fonts();
+        if !self.embedded_names.insert(name.to_string()) {
+            return true; // 同一文件换轨/切解码方式会重复调用，已装过即成功
+        }
+
+        let Some(db) = self.db.as_mut() else {
+            self.embedded_names.remove(name);
+            return false;
+        };
+        let source: fontdb::Source = fontdb::Source::Binary(std::sync::Arc::new(data));
+        let ids = db.load_font_source(source);
+        if ids.is_empty() {
+            self.embedded_names.remove(name);
+            tracing::warn!("subtitle font: 内嵌字体 {name:?} 无法解析，跳过");
+            return false;
+        }
+
+        let family = db
+            .face(ids[0])
+            .and_then(|face| face.families.first().map(|(name, _)| name.clone()));
+        self.embedded_ids.extend(ids.iter().copied());
+        self.resolved.clear();
+        self.order.clear();
+        tracing::info!(
+            "subtitle font: 内嵌字体 {name:?} → family {family:?}（{} 个 face）",
+            ids.len()
+        );
+        true
+    }
+
+    /// 卸载上一份媒体装入的内嵌字体，避免跨文件用错字体。
+    pub fn clear_embedded_fonts(&mut self) {
+        let ids = std::mem::take(&mut self.embedded_ids);
+        if let Some(db) = self.db.as_mut() {
+            for id in ids {
+                db.remove_face(id);
+            }
+        }
+        self.embedded_names.clear();
+        self.resolved.clear();
+        self.order.clear();
     }
 
     /// 构建系统字体索引（已构建则直接返回）
@@ -523,5 +585,43 @@ mod tests {
         lib.set_fallback(b"\x00\x01\x00\x00not a font".to_vec());
         assert!(lib.fallback().is_none(), "坏数据不得装作加载成功");
         assert!(build_face(b"\x00\x01\x00\x00not a font", 0).is_none());
+    }
+
+    /// 内嵌字体不依赖系统索引：空索引下也必须能按 family 命中，
+    /// 卸载后不再命中（避免换文件用错上一份媒体的字体）。
+    #[test]
+    fn embedded_font_is_matched_without_system_index() {
+        let mut probe = fontdb::Database::new();
+        probe.load_system_fonts();
+        let Some((id, family)) = probe.faces().find_map(|face| {
+            face.families
+                .first()
+                .map(|(name, _)| (face.id, name.clone()))
+        }) else {
+            eprintln!("SKIP: 本机没有系统字体可用于内嵌字体测试");
+            return;
+        };
+        let Some(data) = probe.with_face_data(id, |data, _| data.to_vec()) else {
+            eprintln!("SKIP: 读不到系统字体字节");
+            return;
+        };
+
+        let mut lib = FontLibrary::with_empty_index();
+        assert!(lib.register_embedded_font("embedded.ttf", data));
+        assert!(
+            lib.face(&family).is_some(),
+            "内嵌字体应能按 family {family:?} 命中"
+        );
+
+        // 同一附件名重复注册是幂等的（换轨/切解码方式会重复调用）。
+        assert!(lib.register_embedded_font("embedded.ttf", Vec::new()));
+
+        lib.clear_embedded_fonts();
+        assert!(lib.face(&family).is_none(), "卸载后不应再命中");
+
+        assert!(
+            !lib.register_embedded_font("bad.ttf", vec![0; 64]),
+            "坏字体数据必须报失败"
+        );
     }
 }

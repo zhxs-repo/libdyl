@@ -36,11 +36,13 @@ mod tests {
 [V4+ Styles]\nFormat: Name, Fontname, Fontsize\nStyle: Default,Arial,20\n\n\
 [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
 Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,hello ass\n";
+        const VTT_SAMPLE: &str = "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nhello vtt\n";
 
         for format in SUPPORTED_FILE_FORMATS {
             let sample = match *format {
                 "srt" => SRT_SAMPLE,
                 "ass" | "ssa" => ASS_SAMPLE,
+                "vtt" => VTT_SAMPLE,
                 // 新加进能力表却没有样例：测试红，逼着补上再声明
                 other => panic!("未为声明的格式 {other} 准备解析样例"),
             };

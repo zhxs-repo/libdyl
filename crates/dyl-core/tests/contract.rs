@@ -103,12 +103,7 @@ fn commands_round_trip_and_cover_every_op() {
 
 #[test]
 fn command_json_is_internally_tagged() {
-    let envelope = CommandEnvelope::with_request_id(
-        101,
-        Command::LoadFile {
-            url: r"D:\video.mp4".into(),
-        },
-    );
+    let envelope = CommandEnvelope::with_request_id(101, Command::load_file(r"D:\video.mp4"));
     let value = serde_json::to_value(&envelope).unwrap();
     assert_eq!(value["op"], "load_file");
     assert_eq!(value["url"], r"D:\video.mp4");
@@ -327,7 +322,7 @@ fn capabilities_fixtures_round_trip_and_respect_presentation_rules() {
     for platform in cases {
         let caps: Capabilities = round_trip(&format!("capabilities/{platform}.json"));
         assert_eq!(caps.schema, SCHEMA_VERSION);
-        assert_eq!(caps.abi, AbiVersion::V0_8_0);
+        assert_eq!(caps.abi, AbiVersion::V0_9_0);
         assert_eq!(caps.platform, platform);
         assert!(caps.presentation.external_surface);
         assert!(
@@ -391,8 +386,8 @@ fn capabilities_shape_is_stable_across_platforms() {
     for platform in ["android", "linux", "macos", "windows"] {
         let caps: Capabilities = round_trip(&format!("capabilities/{platform}.json"));
         assert_eq!(caps.schema, SCHEMA_VERSION);
-        assert_eq!(caps.abi, AbiVersion::V0_8_0);
-        assert_eq!(caps.abi.packed(), 8 << 8);
+        assert_eq!(caps.abi, AbiVersion::V0_9_0);
+        assert_eq!(caps.abi.packed(), 9 << 8);
         assert_eq!(caps.platform, platform);
 
         // 值不在本 crate 声明，但形状必须齐全：缺字段会让 Dart / C 客户端解析失败
@@ -616,6 +611,8 @@ fn media_types_round_trip_through_serde() {
             height: 1080,
             codec: "h264".into(),
             fps: 23.976,
+            rotation: 0,
+            mirror: None,
         }),
         audio: Some(AudioStreamInfo {
             codec: "aac".into(),

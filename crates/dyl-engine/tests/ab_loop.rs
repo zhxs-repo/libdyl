@@ -125,9 +125,7 @@ fn ab_loop_playback_has_no_phantom_completions() {
     send(
         &engine,
         1,
-        Command::LoadFile {
-            url: asset.to_string_lossy().to_string(),
-        },
+        Command::load_file(asset.to_string_lossy().to_string()),
     );
     let (completed, _) = drain_until_completed(&rx, 1, CommandOp::LoadFile);
     assert_eq!(completed.status, CommandStatus::Ok);
@@ -242,7 +240,7 @@ fn ab_loop_cleared_on_new_file_load() {
     let (mut engine, rx) = Engine::new().expect("engine must start");
     let url = asset.to_string_lossy().to_string();
 
-    send(&engine, 1, Command::LoadFile { url: url.clone() });
+    send(&engine, 1, Command::load_file(url.clone()));
     let (completed, _) = drain_until_completed(&rx, 1, CommandOp::LoadFile);
     assert_eq!(completed.status, CommandStatus::Ok);
 
@@ -259,7 +257,7 @@ fn ab_loop_cleared_on_new_file_load() {
     assert!(engine.snapshot().ab_loop.is_some());
 
     // A/B 点属于旧文件的时间轴：加载新文件必须清除
-    send(&engine, 3, Command::LoadFile { url });
+    send(&engine, 3, Command::load_file(url));
     let (completed, _) = drain_until_completed(&rx, 3, CommandOp::LoadFile);
     assert_eq!(completed.status, CommandStatus::Ok);
     assert_eq!(engine.snapshot().ab_loop, None);

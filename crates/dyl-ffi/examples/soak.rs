@@ -257,12 +257,7 @@ fn main() {
     let mut totals = EventTotals::default();
     let mut pending: HashMap<u64, &'static str> = HashMap::new();
 
-    let load_id = submit(
-        &engine,
-        Command::LoadFile {
-            url: video_path.clone(),
-        },
-    );
+    let load_id = submit(&engine, Command::load_file(video_path.clone()));
     pending.insert(load_id, "load_file");
 
     // 加载是异步的：Play 必须等 file_loaded 落地，否则会在 loading 态被拒

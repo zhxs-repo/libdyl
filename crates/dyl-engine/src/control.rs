@@ -3,6 +3,7 @@
 //! 这里只做状态校验、非阻塞调用与事件/快照发布；打开文件、加载字体、创建 GPU
 //! 输出都在 worker 线程，避免把 UI 线程的控制通道堵在 I/O 上。
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,7 +15,7 @@ use dyl_core::contract::{
     SnapshotError, StateChangeReason, StateChanged, StatsSnapshot, SubtitleSnapshot,
     SurfaceDetached, SurfaceStatus, SyncConfig, TrackKind, Upscaler, Warning, SCHEMA_VERSION,
 };
-use dyl_ffmpeg::TrackSelection;
+use dyl_ffmpeg::{SourceOptions, TrackSelection};
 use dyl_pipeline::pipeline::SeekRequest;
 use dyl_pipeline::{Pipeline, PipelineEvent, PipelineEventMsg};
 use dyl_render::UpscaleConfig;
@@ -67,6 +68,9 @@ pub(crate) struct ControlState {
 
     state: PlayerState,
     source: Option<String>,
+    /// 当前来源的请求头/代理（ABI 0.9.0）。seek、切轨、切解码都会重开管线，
+    /// 每次都从这里取，保证带鉴权的 URL 在重开后仍然有凭据。
+    source_options: SourceOptions,
     media: Option<MediaInfo>,
     duration_ms: u64,
     position_ms: u64,
@@ -116,6 +120,7 @@ impl ControlState {
             events: EventBus::new(event_tx),
             state: PlayerState::Idle,
             source: None,
+            source_options: SourceOptions::default(),
             media: None,
             duration_ms: 0,
             position_ms: 0,
@@ -214,7 +219,11 @@ impl ControlState {
         }
 
         match command {
-            Command::LoadFile { url } => self.cmd_load_file(request_id, url),
+            Command::LoadFile {
+                url,
+                headers,
+                proxy,
+            } => self.cmd_load_file(request_id, url, headers, proxy),
             Command::Play => self.cmd_play(request_id),
             Command::Pause => self.cmd_pause(request_id),
             Command::Stop => self.cmd_stop(request_id),
@@ -297,7 +306,27 @@ impl ControlState {
         }
     }
 
-    fn cmd_load_file(&mut self, request_id: u64, url: String) {
+    fn cmd_load_file(
+        &mut self,
+        request_id: u64,
+        url: String,
+        headers: Option<BTreeMap<String, String>>,
+        proxy: Option<String>,
+    ) {
+        // `validate` 已同步拒绝过非法头；这里再构造一次是为了拿到归一化
+        // （去重/排序）后的结果存进状态 —— 重启管线必须复用同一份头，
+        // 否则 seek 之后带鉴权的源会突然 403。
+        let options =
+            match dyl_ffmpeg::source::SourceOptions::new(headers.as_ref(), proxy.as_deref()) {
+                Ok(options) => options,
+                Err(error) => {
+                    let error = EngineError::from(error);
+                    self.record_error(&error);
+                    self.complete_error(request_id, CommandOp::LoadFile, &error);
+                    return;
+                }
+            };
+
         self.cancel_pending_load(CommandStatus::Superseded);
         self.cancel_pending_restart(CommandStatus::Cancelled);
         self.cancel_pending_seek(CommandStatus::Cancelled);
@@ -305,6 +334,7 @@ impl ControlState {
 
         self.load_generation += 1;
         self.source = Some(url.clone());
+        self.source_options = options;
         self.media = None;
         self.duration_ms = 0;
         self.position_ms = 0;
@@ -1291,6 +1321,7 @@ impl ControlState {
             request_id,
             op,
             source,
+            source_options: self.source_options.clone(),
             purpose,
             session: self.session,
             selection,

@@ -654,7 +654,7 @@ fn main() {
     // 启动后先入队 load_file；resumed() 只负责建窗与 attach
     if let Err(error) = app
         .engine
-        .command(CommandEnvelope::new(Command::LoadFile { url: source }))
+        .command(CommandEnvelope::new(Command::load_file(source)))
     {
         eprintln!("FATAL: load_file rejected: {error}");
         std::process::exit(1);

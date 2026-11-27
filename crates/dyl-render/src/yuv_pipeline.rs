@@ -7,7 +7,8 @@ use dyl_ffmpeg::VideoFrame;
 
 /// `ColorParams` uniform 的字节数：
 /// `matrix + full_range + transfer + primaries`（16 字节）
-/// + `dst_peak_nits + src_peak_nits`（8 字节）+ 8 字节填充（uniform 结构 16 字节对齐）
+/// + `dst_peak_nits + src_peak_nits`（8 字节）
+/// + `rotation + flip`（8 字节；原先的 padding 槽，刚好保持 16 字节对齐）
 const COLOR_PARAMS_SIZE: u64 = 32;
 
 /// HDR→SDR 映射参数。
@@ -70,6 +71,15 @@ pub(crate) fn color_params_bytes(
     bytes[12..16].copy_from_slice(&primaries);
     bytes[16..20].copy_from_slice(&hdr.dst_peak_nits.to_ne_bytes());
     bytes[20..24].copy_from_slice(&hdr.src_peak_nits.to_ne_bytes());
+    // 24..32 原本是两个 padding；方向信息正好填进去，uniform 仍是 32 字节
+    let quarters = u32::from(frame.orientation.rotation / 90);
+    bytes[24..28].copy_from_slice(&quarters.to_ne_bytes());
+    let flip = match frame.orientation.mirror {
+        dyl_ffmpeg::Mirror::None => 0u32,
+        dyl_ffmpeg::Mirror::Horizontal => 1,
+        dyl_ffmpeg::Mirror::Vertical => 2,
+    };
+    bytes[28..32].copy_from_slice(&flip.to_ne_bytes());
     bytes
 }
 
@@ -226,7 +236,9 @@ pub(crate) fn setup_yuv_pipeline(
             },
             wgpu::BindGroupLayoutEntry {
                 binding: 3,
-                visibility: wgpu::ShaderStages::FRAGMENT,
+                // 顶点阶段也要读：旋转/镜像在 UV 变换里完成，只给 FRAGMENT
+                // 会让 create_render_pipeline 直接校验失败
+                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: false,
@@ -319,6 +331,7 @@ mod tests {
             height,
             display_width: width,
             display_height: height,
+            orientation: Default::default(),
             format: PixelFormat::Yuv420p,
             color_space: space,
             color_primaries: ColorPrimaries::Unspecified,
@@ -443,6 +456,26 @@ mod tests {
         let v = vec![20u8];
         let result = interleave_uv_planes(&u, 2, &v, 2, 2, 1);
         assert_eq!(result, vec![10, 20, 128, 128]);
+    }
+
+    /// 方向信息必须落在 uniform 的 24..32（原两个 padding 槽），
+    /// 否则着色器读到 0 会把竖拍视频画成躺倒
+    #[test]
+    fn color_params_pack_orientation_into_padding() {
+        let mut frame = frame(ColorSpace::Bt709, ColorRange::Limited, 2, 2);
+        frame.orientation = dyl_ffmpeg::Orientation {
+            rotation: 270,
+            mirror: dyl_ffmpeg::Mirror::Vertical,
+        };
+        let bytes = color_params_bytes(&frame, HdrTarget::default());
+        assert_eq!(bytes.len(), COLOR_PARAMS_SIZE as usize);
+        assert_eq!(u32::from_ne_bytes(bytes[24..28].try_into().unwrap()), 3);
+        assert_eq!(u32::from_ne_bytes(bytes[28..32].try_into().unwrap()), 2);
+
+        frame.orientation = dyl_ffmpeg::Orientation::IDENTITY;
+        let bytes = color_params_bytes(&frame, HdrTarget::default());
+        assert_eq!(u32::from_ne_bytes(bytes[24..28].try_into().unwrap()), 0);
+        assert_eq!(u32::from_ne_bytes(bytes[28..32].try_into().unwrap()), 0);
     }
 
     /// 在真实 GPU 上跑一遍 `yuv_to_rgb.wgsl` 的灰阶斜坡，把 PQ→SDR 的色调
@@ -767,6 +800,289 @@ mod tests {
                 "调高目标峰值应更亮：60 nit -> {}, 100 nit -> {}",
                 dim[mid],
                 bright[mid]
+            );
+        }
+    }
+
+    /// 在真实 GPU 上验证 UV 旋转：四个象限写不同亮度的 Y，渲染后读回，
+    /// 断言画面确实转了，而不是只有元数据对。
+    ///
+    /// 元数据测试能证明"读到了矩阵"，证明不了着色器把像素摆正了：
+    /// 符号写反只表现为画面转了 180°，两者元数据完全一致。
+    mod gpu_orientation {
+        use super::*;
+
+        const SIZE: u32 = 256;
+        /// 四象限的 limited-range Y：TL/TR/BL/BR
+        const QUADS: [u8; 4] = [16, 64, 128, 200];
+
+        fn y_plane() -> Vec<u8> {
+            let mut out = Vec::with_capacity((SIZE * SIZE) as usize);
+            for y in 0..SIZE {
+                for x in 0..SIZE {
+                    let q = match (x < SIZE / 2, y < SIZE / 2) {
+                        (true, true) => 0,
+                        (false, true) => 1,
+                        (true, false) => 2,
+                        (false, false) => 3,
+                    };
+                    out.push(QUADS[q]);
+                }
+            }
+            out
+        }
+
+        fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
+            let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+                backends: wgpu::Backends::all(),
+                flags: wgpu::InstanceFlags::default(),
+                memory_budget_thresholds: Default::default(),
+                backend_options: Default::default(),
+                display: None,
+            });
+            let adapter =
+                pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::HighPerformance,
+                    compatible_surface: None,
+                    force_fallback_adapter: false,
+                }))
+                .ok()?;
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("orientation_test_device"),
+                required_features: wgpu::Features::empty(),
+                required_limits:
+                    wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+                experimental_features: Default::default(),
+                memory_hints: Default::default(),
+                trace: Default::default(),
+            }))
+            .ok()
+        }
+
+        /// 渲染一次，返回画面四象限的 R 码值（TL/TR/BL/BR）
+        fn render(orientation: dyl_ffmpeg::Orientation) -> [u8; 4] {
+            let (device, queue) = gpu().expect("此测试需要可用的 GPU 适配器");
+            let (pipeline, bind_group, y_tex, uv_tex, params, _bgl) = setup_yuv_pipeline(
+                &device,
+                wgpu::TextureFormat::Rgba8Unorm,
+                SIZE,
+                SIZE,
+                "orientation",
+            );
+
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &y_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &y_plane(),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(SIZE),
+                    rows_per_image: Some(SIZE),
+                },
+                wgpu::Extent3d {
+                    width: SIZE,
+                    height: SIZE,
+                    depth_or_array_layers: 1,
+                },
+            );
+            // 色度平面是半分辨率、UV 交织（每像素 2 字节）
+            let uv_w = SIZE / 2;
+            let neutral = vec![128u8; (uv_w * uv_w * 2) as usize];
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &uv_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &neutral,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(uv_w * 2),
+                    rows_per_image: Some(uv_w),
+                },
+                wgpu::Extent3d {
+                    width: uv_w,
+                    height: uv_w,
+                    depth_or_array_layers: 1,
+                },
+            );
+
+            // BT.709 + limited range + SDR：方向之外的一切保持中性
+            let mut bytes = [0u8; 32];
+            bytes[0..4].copy_from_slice(&1u32.to_ne_bytes());
+            bytes[4..8].copy_from_slice(&0u32.to_ne_bytes());
+            bytes[8..12].copy_from_slice(&0u32.to_ne_bytes());
+            bytes[12..16].copy_from_slice(&0u32.to_ne_bytes());
+            bytes[16..20].copy_from_slice(&85f32.to_ne_bytes());
+            bytes[20..24].copy_from_slice(&1000f32.to_ne_bytes());
+            bytes[24..28].copy_from_slice(&u32::from(orientation.rotation / 90).to_ne_bytes());
+            let flip = match orientation.mirror {
+                dyl_ffmpeg::Mirror::None => 0u32,
+                dyl_ffmpeg::Mirror::Horizontal => 1,
+                dyl_ffmpeg::Mirror::Vertical => 2,
+            };
+            bytes[28..32].copy_from_slice(&flip.to_ne_bytes());
+            queue.write_buffer(&params, 0, &bytes);
+
+            let target = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("orientation_target"),
+                size: wgpu::Extent3d {
+                    width: SIZE,
+                    height: SIZE,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("orientation_encoder"),
+            });
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("orientation_pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    ..Default::default()
+                });
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, &bind_group, &[]);
+                pass.set_viewport(0.0, 0.0, SIZE as f32, SIZE as f32, 0.0, 1.0);
+                pass.draw(0..4, 0..1);
+            }
+
+            let padded = SIZE * 4; // 1024，天然满足 256 对齐
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("orientation_readback"),
+                size: u64::from(padded) * u64::from(SIZE),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &target,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &buffer,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(padded),
+                        rows_per_image: Some(SIZE),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: SIZE,
+                    height: SIZE,
+                    depth_or_array_layers: 1,
+                },
+            );
+            queue.submit([encoder.finish()]);
+
+            buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+            let _ = device.poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            });
+            let data = buffer.slice(..).get_mapped_range();
+            let at = |x: u32, y: u32| data[((y * padded) + x * 4) as usize];
+            [
+                at(SIZE / 4, SIZE / 4),
+                at(SIZE * 3 / 4, SIZE / 4),
+                at(SIZE / 4, SIZE * 3 / 4),
+                at(SIZE * 3 / 4, SIZE * 3 / 4),
+            ]
+        }
+
+        /// Y 码值 → 显示 R 码值（limited range，中性色度）
+        fn luma_to_r(y: u8) -> i32 {
+            (((i32::from(y) - 16) * 255) as f32 / 219.0).round() as i32
+        }
+
+        fn assert_quads(actual: [u8; 4], expected: [u8; 4], label: &str) {
+            for i in 0..4 {
+                let want = luma_to_r(expected[i]);
+                let got = i32::from(actual[i]);
+                assert!(
+                    (got - want).abs() <= 3,
+                    "{label}: 第 {i} 象限应为 {want}，实际 {got}（全部 {actual:?}）"
+                );
+            }
+        }
+
+        #[test]
+        fn quarters_place_source_quadrants_correctly() {
+            let Some(_) = gpu() else {
+                eprintln!("SKIP: 没有可用的 GPU 适配器");
+                return;
+            };
+            use dyl_ffmpeg::{Mirror, Orientation};
+
+            // 顺时针 90：显示 TL ← 源 BL，TR ← 源 TL，BL ← 源 BR，BR ← 源 TR
+            let q = |r| Orientation {
+                rotation: r,
+                mirror: Mirror::None,
+            };
+            assert_quads(
+                render(q(90)),
+                [QUADS[2], QUADS[0], QUADS[3], QUADS[1]],
+                "顺时针 90",
+            );
+            assert_quads(
+                render(q(180)),
+                [QUADS[3], QUADS[2], QUADS[1], QUADS[0]],
+                "180",
+            );
+            assert_quads(
+                render(q(270)),
+                [QUADS[1], QUADS[3], QUADS[0], QUADS[2]],
+                "顺时针 270",
+            );
+            assert_quads(render(q(0)), QUADS, "不旋转");
+        }
+
+        #[test]
+        fn mirrors_flip_the_expected_axis() {
+            let Some(_) = gpu() else {
+                eprintln!("SKIP: 没有可用的 GPU 适配器");
+                return;
+            };
+            use dyl_ffmpeg::{Mirror, Orientation};
+
+            assert_quads(
+                render(Orientation {
+                    rotation: 0,
+                    mirror: Mirror::Horizontal,
+                }),
+                [QUADS[1], QUADS[0], QUADS[3], QUADS[2]],
+                "水平镜像",
+            );
+            assert_quads(
+                render(Orientation {
+                    rotation: 0,
+                    mirror: Mirror::Vertical,
+                }),
+                [QUADS[2], QUADS[3], QUADS[0], QUADS[1]],
+                "垂直镜像",
             );
         }
     }
