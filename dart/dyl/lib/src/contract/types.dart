@@ -351,7 +351,7 @@ class AbiVersion {
         patch: _int(json['patch']),
       );
 
-  static const current = AbiVersion(major: 0, minor: 8, patch: 0);
+  static const current = AbiVersion(major: 0, minor: 9, patch: 0);
 
   final int major;
   final int minor;
@@ -456,12 +456,27 @@ class TrackInfo {
       };
 }
 
+/// 容器 display matrix 的镜像轴。
+enum MirrorAxis {
+  horizontal('horizontal'),
+  vertical('vertical');
+
+  const MirrorAxis(this.wire);
+
+  final String wire;
+
+  static MirrorAxis fromWire(String wire) =>
+      _enumFromWire(values, (v) => v.wire, wire, 'mirror axis');
+}
+
 class VideoStreamInfo {
   const VideoStreamInfo({
     required this.width,
     required this.height,
     required this.codec,
     required this.fps,
+    this.rotation = 0,
+    this.mirror,
   });
 
   factory VideoStreamInfo.fromJson(Map<String, dynamic> json) =>
@@ -470,21 +485,33 @@ class VideoStreamInfo {
         height: _int(json['height']),
         codec: json['codec'] as String,
         fps: _double(json['fps']),
+        rotation: _int(json['rotation'] ?? 0),
+        mirror: json['mirror'] == null
+            ? null
+            : MirrorAxis.fromWire(json['mirror'] as String),
       );
 
   /// 显示宽度（像素宽高比 SAR 已应用）。
   final int width;
 
-  /// 显示高度（SAR 已应用；当前恒等于编码高度）。
+  /// 显示高度（SAR 已应用；旋转 90/270 时已与编码高度对调）。
   final int height;
   final String codec;
   final double fps;
+
+  /// 容器 display matrix 的顺时针旋转角：0 / 90 / 180 / 270。
+  final int rotation;
+
+  /// 与旋转叠加的镜像轴；`null` 表示无镜像。
+  final MirrorAxis? mirror;
 
   Map<String, dynamic> toJson() => {
         'width': width,
         'height': height,
         'codec': codec,
         'fps': fps,
+        'rotation': rotation,
+        'mirror': mirror?.wire,
       };
 }
 
@@ -493,6 +520,7 @@ class AudioStreamInfo {
     required this.codec,
     required this.channels,
     required this.sampleRate,
+    this.mode,
   });
 
   factory AudioStreamInfo.fromJson(Map<String, dynamic> json) =>
@@ -500,16 +528,21 @@ class AudioStreamInfo {
         codec: json['codec'] as String,
         channels: _int(json['channels']),
         sampleRate: _int(json['sample_rate']),
+        mode: json['mode'] as String?,
       );
 
   final String codec;
   final int channels;
   final int sampleRate;
 
+  /// 实际输出模式：`pcm` 或 `passthrough`；缺失表示旧夹具的 `pcm`。
+  final String? mode;
+
   Map<String, dynamic> toJson() => {
         'codec': codec,
         'channels': channels,
         'sample_rate': sampleRate,
+        if (mode != null) 'mode': mode,
       };
 }
 

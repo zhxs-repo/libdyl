@@ -6,7 +6,13 @@ sealed class Command {
 
   factory Command.fromJson(Map<String, dynamic> json) {
     return switch (CommandOp.fromWire(json['op'] as String)) {
-      CommandOp.loadFile => LoadFileCommand(json['url'] as String),
+      CommandOp.loadFile => LoadFileCommand(
+          json['url'] as String,
+          headers: json['headers'] == null
+              ? null
+              : Map<String, String>.from(json['headers'] as Map),
+          proxy: json['proxy'] as String?,
+        ),
       CommandOp.play => const PlayCommand(),
       CommandOp.pause => const PauseCommand(),
       CommandOp.stop => const StopCommand(),
@@ -63,15 +69,22 @@ sealed class Command {
 }
 
 class LoadFileCommand extends Command {
-  const LoadFileCommand(this.url);
+  const LoadFileCommand(this.url, {this.headers, this.proxy});
 
   final String url;
+  final Map<String, String>? headers;
+  final String? proxy;
 
   @override
   CommandOp get op => CommandOp.loadFile;
 
   @override
-  Map<String, dynamic> toJson() => {'op': op.wire, 'url': url};
+  Map<String, dynamic> toJson() => {
+        'op': op.wire,
+        'url': url,
+        if (headers != null) 'headers': headers,
+        if (proxy != null) 'proxy': proxy,
+      };
 }
 
 class PlayCommand extends Command {

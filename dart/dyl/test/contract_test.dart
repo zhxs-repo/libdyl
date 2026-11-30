@@ -110,9 +110,43 @@ void main() {
         'config': null,
       });
     });
+
+    test('load file keeps typed headers and proxy', () {
+      final raw =
+          _loadJson('commands/load_file_headers.json') as Map<String, dynamic>;
+      final envelope = CommandEnvelope.fromJson(raw);
+      final command = envelope.command as LoadFileCommand;
+      expect(command.headers, isA<Map<String, String>>());
+      expect(command.headers!['Authorization'], 'Bearer eyJhbGciOi');
+      expect(command.proxy, 'http://127.0.0.1:7890');
+      expect(envelope.toJson(), raw);
+    });
   });
 
   group('events', () {
+    test('video display matrix and audio output mode round-trip', () {
+      final video = VideoStreamInfo.fromJson({
+        'width': 1080,
+        'height': 1920,
+        'codec': 'hevc',
+        'fps': 30.0,
+        'rotation': 90,
+        'mirror': 'horizontal',
+      });
+      expect(video.rotation, 90);
+      expect(video.mirror, MirrorAxis.horizontal);
+      expect(video.toJson()['mirror'], 'horizontal');
+
+      final audio = AudioStreamInfo.fromJson({
+        'codec': 'eac3',
+        'channels': 6,
+        'sample_rate': 48000,
+        'mode': 'passthrough',
+      });
+      expect(audio.mode, 'passthrough');
+      expect(audio.toJson()['mode'], 'passthrough');
+    });
+
     test('sequences round-trip and seq is monotonic', () {
       final files = _jsonFiles('events');
       expect(files, hasLength(7));
@@ -398,14 +432,13 @@ void main() {
         expect(caps.protocols, contains('http'));
         expect(caps.protocols, isNot(contains('file')),
             reason: '本地路径不是 URL 协议');
-        // https 是否可用取决于构建时 FFmpeg 是否带 TLS 后端
-        expect(caps.protocols.contains('https'),
-            platform == 'android' ? isFalse : isTrue);
+        // pinned fixtures 对应启用 mbedTLS 的 Android 构建与桌面 TLS 构建。
+        expect(caps.protocols, contains('https'));
       }
     });
 
     test('ABI version packs as major<<16|minor<<8|patch', () {
-      expect(AbiVersion.current.packed, 8 << 8);
+      expect(AbiVersion.current.packed, 9 << 8);
       expect(AbiVersion.current.isCompatible, isTrue);
       expect(
           const AbiVersion(major: 6, minor: 0, patch: 0).isCompatible, isFalse);

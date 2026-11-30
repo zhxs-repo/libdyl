@@ -221,7 +221,7 @@ class DylClient {
     return (result, completer.future);
   }
 
-  /// Load a local media file and resolve with the media discovered by demux.
+  /// Load local or network media and resolve with the media discovered by demux.
   ///
   /// Existence and demux failures reject the future with
   /// [DylCommandException]; a superseded load (a newer `loadFile` arrived
@@ -229,10 +229,15 @@ class DylClient {
   Future<MediaInfo> loadFile(
     String url, {
     Duration timeout = const Duration(seconds: 10),
+    Map<String, String>? headers,
+    String? proxy,
   }) {
     _ensureAlive();
     final pending = _PendingLoad(Completer<MediaInfo>());
-    final (requestId, _) = _dispatch(LoadFileCommand(url), timeout);
+    final (requestId, _) = _dispatch(
+      LoadFileCommand(url, headers: headers, proxy: proxy),
+      timeout,
+    );
     // Events are only polled on a timer, so nothing can arrive between
     // `_dispatch` returning and this registration.
     _pendingLoads[requestId] = pending;
