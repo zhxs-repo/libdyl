@@ -15,6 +15,9 @@
 # 做传递闭包。av* / sw* 家族以外的系统 DLL（KERNEL32、opengl32、dwmapi…）不复制。
 # 闭包里最容易漏的是 swresample-N.dll：没有任何一层直接导入它，只有 avcodec 导入。
 # dav1d.dll 是 AV1 软解解码器（FFmpeg 的 libdav1d 依赖它），不带版本号，单独列出。
+# zlib 同理：avformat/avcodec 用它解 Matroska 压缩字幕轨。名字随构建来源而变 ——
+# vcpkg 的 zlib 端口装的是 `z.dll`（配 `z.lib`），上游 MSVC 构建才叫 `zlib1.dll`，
+# 两个都列，避免换构建后闭包静默少一个 DLL。
 #
 # 闭包之外还补 VCRUNTIME140.dll：FFmpeg DLL import 它，而它不是 Windows 自带的
 # （本机的 System32 副本来自 rustup 顺手装的 VC++ 运行库），干净机器上没有。
@@ -82,7 +85,7 @@ echo "==> FFmpeg DLL 来源: $FFMPEG_BIN"
 # 直接 grep 导入表里的 ASCII 名字即可，够用且不需要 PE 解析器；
 # 真正的裁决是第 6 步的加载测试。
 sonames() {
-  grep -a -o -i -E '(av|sw)[a-z]+-[0-9]+\.dll|dav1d\.dll' "$1" 2>/dev/null | tr 'A-Z' 'a-z' | sort -u
+  grep -a -o -i -E '(av|sw)[a-z]+-[0-9]+\.dll|dav1d\.dll|zlib1?\.dll|z\.dll' "$1" 2>/dev/null | tr 'A-Z' 'a-z' | sort -u
 }
 
 QUEUE=()

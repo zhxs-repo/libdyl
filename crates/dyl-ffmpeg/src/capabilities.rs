@@ -91,6 +91,24 @@ pub fn demuxer_available(name: &str) -> bool {
     !unsafe { ffmpeg_next::ffi::av_find_input_format(cname.as_ptr()) }.is_null()
 }
 
+/// 本构建是否编入了 zlib（`CONFIG_ZLIB`）。
+///
+/// 只有 Matroska 的压缩轨依赖它：轨道 `ContentCompression` 里 `ContentCompAlgo=0`
+/// （常见于老 mkvmerge 用 `--compression` 压过的 PGS/SRT）在没有 zlib 时会被
+/// matroskadec 判成 "Unsupported encoding type"，随后压缩字节被当原始字幕送进
+/// 解码器，表现为「字幕损坏」而不是「这个构建不支持」。所以这个探测既用于回归
+/// 测试跳过，也用于打开文件时的诊断日志。
+///
+/// 判据是 `avutil_configuration()`（configure 行）里有没有 `--enable-zlib`：
+/// 本仓库的两个构建入口都显式传这个开关（vcpkg 端口与
+/// `scripts/build_ffmpeg_android.sh`），因此这里不会漏报；外部构建若靠 zlib 默认
+/// 开启而不写开关，最坏结果只是测试被跳过，不会误报成支持。
+pub fn zlib_available() -> bool {
+    // Safety: avutil_configuration 返回指向静态 NUL 结尾字符串的常量指针
+    let cfg = unsafe { std::ffi::CStr::from_ptr(ffmpeg_next::ffi::avutil_configuration()) };
+    cfg.to_string_lossy().contains("--enable-zlib")
+}
+
 /// 依赖 TLS 后端的 scheme。
 ///
 /// `rtmps`/`https` 的 URLProtocol 在没有 TLS 后端时也会被注册（`rtmpproto.c`

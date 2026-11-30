@@ -72,6 +72,14 @@ fn main() {
             println!("cargo:rustc-link-lib=static={lib}");
         }
 
+        // zlib: `--enable-zlib` (scripts/build_ffmpeg_android.sh) makes
+        // matroskadec inflate compressed subtitle tracks, so libavformat
+        // references inflate()/zlibVersion() and the final link needs the NDK's
+        // libz. Android ships libz.so on every device, so this adds a
+        // DT_NEEDED but no extra artifact. Harmless when FFmpeg was built
+        // without zlib: an unused -lz pulls in nothing.
+        println!("cargo:rustc-link-lib=z");
+
         // mbedTLS: with `--enable-mbedtls` (scripts/build_ffmpeg_android.sh) the
         // FFmpeg archives reference mbedtls_* symbols but do not bundle the TLS
         // library, so the final cdylib link needs it. Order matters for static

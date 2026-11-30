@@ -123,9 +123,17 @@ cd "$SRC"
 # case in its --toolchain switch (only `clang-*` sanitizer variants, msvc, gcov, ...),
 # `--toolchain=llvm` only exists from FFmpeg 8 on, and the NDK dropped GNU binutils
 # back in r23 -- so the llvm binutils have to be named one by one.
-# --disable-autodetect keeps the dependency set at "libc + mbedTLS" (no zlib, no
-#   iconv), which keeps the static link from dragging in more system libs. TLS is
-#   opted in explicitly through $TLS_ARGS when the mbedTLS prefix exists.
+# --disable-autodetect keeps the dependency set at "libc + zlib + mbedTLS" (no
+#   iconv, no libxml2, ...), which keeps the static link from dragging in more
+#   system libs. Everything the build needs beyond libc is opted in explicitly:
+#   zlib through --enable-zlib (see below) and TLS through $TLS_ARGS when the
+#   mbedTLS prefix exists.
+# --enable-zlib: Matroska stores compressed subtitle tracks as raw deflate
+#   payloads (`ContentCompression` → `ContentCompAlgo=0`, element 0x4254);
+#   without CONFIG_ZLIB, matroskadec hands those bytes to the subtitle decoder
+#   unchanged and PGS/DVB/SRT tracks in such files fail as "corrupt". zlib is in
+#   the NDK sysroot (`libz.so` + `zlib.h`) and every Android device ships it, so
+#   this costs no extra .so.
 # --disable-encoders: dyl only demuxes and decodes (no encoder is referenced
 #   anywhere in crates/), and dropping the encoders removes a large chunk of
 #   libavcodec -- including the native Opus encoder that Android cannot load.
@@ -150,6 +158,7 @@ cd "$SRC"
     --disable-doc \
     --disable-devices \
     --disable-autodetect \
+    --enable-zlib \
     --disable-encoders \
     --disable-debug \
     --enable-stripping \
