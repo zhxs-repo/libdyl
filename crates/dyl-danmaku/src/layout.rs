@@ -579,8 +579,7 @@ impl PreparedLayout {
 
         let mut frame_items = Vec::with_capacity(end_idx.saturating_sub(start_idx));
 
-        for i in start_idx..end_idx {
-            let item = &self.items[i];
+        for (i, item) in self.items.iter().enumerate().take(end_idx).skip(start_idx) {
             let elapsed = current_time - item.start_time;
 
             // 尚未开始

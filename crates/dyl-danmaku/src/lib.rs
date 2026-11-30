@@ -16,6 +16,6 @@ pub mod types;
 
 pub use glyph_atlas::{GlyphAtlas, GlyphAtlasSnapshot, GlyphInstance, RenderPlan, TextRasterizer};
 pub use layout::{FrameItem, FrameLayout, LayoutEngine, PreparedItem, PreparedLayout};
-pub use parser::{BilibiliXmlParser, DanmakuParser, JsonParser};
-pub use renderer::{DanmakuEngine, DanmakuState};
+pub use parser::{parse_danmaku, parse_danmaku_file, BilibiliXmlParser, DanmakuParser, JsonParser};
+pub use renderer::{DanmakuEngine, DanmakuState, PreparedDanmaku};
 pub use types::{DanmakuConfig, DanmakuInstance, DanmakuItem, DanmakuMode};

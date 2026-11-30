@@ -129,6 +129,25 @@ fn instance_capacity_for(current: usize, needed: usize) -> usize {
     needed.max(current * 2).max(MIN_INSTANCE_CAPACITY)
 }
 
+/// 已在加载线程完成解析、布局和 prepare 的弹幕数据。
+///
+/// 控制线程确认请求仍有效后通过 [`DanmakuEngine::apply_prepared`] 一次性提交。
+pub struct PreparedDanmaku {
+    items: Vec<DanmakuItem>,
+    instances: Vec<DanmakuInstance>,
+    prepared: PreparedLayout,
+}
+
+impl PreparedDanmaku {
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+}
+
 /// 弹幕渲染状态 — 由 DanmakuEngine 和 render 线程共享
 pub struct DanmakuState {
     /// 布局后的弹幕实例列表
@@ -304,8 +323,8 @@ impl DanmakuEngine {
         self.state.clone()
     }
 
-    /// 加载弹幕数据并执行布局 + prepare
-    pub fn load_items(&self, items: Vec<DanmakuItem>) {
+    /// 在加载线程完成布局与 prepare，不修改共享状态。
+    pub fn prepare_items(&self, items: Vec<DanmakuItem>) -> PreparedDanmaku {
         let mut engine = LayoutEngine::new(self.config.clone());
         if let Some(font_data) = self.font_data.as_ref() {
             let font_data = Arc::new(font_data.clone());
@@ -325,7 +344,7 @@ impl DanmakuEngine {
                 .map(|i| i.end_time)
                 .fold(f64::NEG_INFINITY, f64::max);
             tracing::info!(
-                "DanmakuEngine::load_items: {} items -> {} instances, time=[{:.2}s, {:.2}s]",
+                "DanmakuEngine::prepare_items: {} items -> {} instances, time=[{:.2}s, {:.2}s]",
                 items.len(),
                 instances.len(),
                 min_start,
@@ -333,33 +352,37 @@ impl DanmakuEngine {
             );
         } else {
             tracing::warn!(
-                "DanmakuEngine::load_items: {} items parsed but 0 instances produced",
+                "DanmakuEngine::prepare_items: {} items parsed but 0 instances produced",
                 items.len()
             );
         }
 
-        // 构建 PreparedLayout（预处理阶段）
         let prepared = engine.prepare(&instances);
+        PreparedDanmaku {
+            items,
+            instances,
+            prepared,
+        }
+    }
 
+    /// 控制线程校验 generation 后提交已准备好的弹幕数据。
+    pub fn apply_prepared(&self, prepared: PreparedDanmaku) {
         let mut state = self.state.lock();
-        state.items = items;
-        state.instances = instances;
-        state.prepared = Some(prepared);
+        state.items = prepared.items;
+        state.instances = prepared.instances;
+        state.prepared = Some(prepared.prepared);
         state.prepared_revision += 1;
+    }
+
+    /// 加载弹幕数据并执行布局 + prepare。
+    pub fn load_items(&self, items: Vec<DanmakuItem>) {
+        let prepared = self.prepare_items(items);
+        self.apply_prepared(prepared);
     }
 
     /// 从文件加载弹幕（自动选择解析器）
     pub fn load_from_file(&self, path: &str) -> dyl_core::Result<()> {
-        let data = std::fs::read(path)
-            .map_err(|e| dyl_core::DylError::FileNotFound(format!("{}: {}", path, e)))?;
-
-        let ext = std::path::Path::new(path)
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("json");
-
-        let parser = crate::parser::parser_for_extension(ext);
-        let items = parser.parse(&data);
+        let items = crate::parser::parse_danmaku_file(path)?;
         tracing::info!("DanmakuEngine: loaded {} items from {}", items.len(), path);
         self.load_items(items);
         Ok(())
@@ -1212,6 +1235,31 @@ fn upload_rg8_texture(
 mod tests {
     use super::*;
     use crate::glyph_atlas::{PackedGlyph, RasterizedGlyph, TextGlyphPlacement};
+
+    #[test]
+    fn load_from_file_rejects_bad_danmaku_without_replacing_items() {
+        let path =
+            std::env::temp_dir().join(format!("dyl_danmaku_renderer_{}.xml", std::process::id()));
+        std::fs::write(&path, "<i><d p=\"1,1,25\">broken</d></i>").expect("write bad xml");
+
+        let engine = DanmakuEngine::new(DanmakuConfig::default());
+        engine.load_items(vec![DanmakuItem {
+            time_ms: 1000,
+            mode: crate::types::DanmakuMode::ScrollRight,
+            font_size: 25,
+            color: 0xFFFFFF,
+            text: "keep me".to_string(),
+        }]);
+        assert!(engine
+            .load_from_file(path.to_str().expect("UTF-8 path"))
+            .is_err());
+        let state = engine.shared_state();
+        let state = state.lock();
+        assert_eq!(state.items.len(), 1);
+        assert_eq!(state.items[0].text, "keep me");
+        drop(state);
+        std::fs::remove_file(path).expect("remove bad xml");
+    }
 
     fn glyph(x: f32) -> GlyphInstance {
         GlyphInstance {
