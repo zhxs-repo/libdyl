@@ -5,7 +5,7 @@ use std::sync::Arc;
 use rmcp::ErrorData as McpError;
 use serde_json::Value;
 
-use crate::session::SessionManager;
+use crate::session::{CancellationToken, SessionManager};
 
 type McpResult<T> = std::result::Result<T, McpError>;
 
@@ -19,11 +19,25 @@ fn map_session_error(prefix: &str, e: String) -> McpError {
 
 pub struct DylTools {
     sessions: Arc<SessionManager>,
+    cancellation: Option<CancellationToken>,
 }
 
 impl DylTools {
     pub fn new(sessions: Arc<SessionManager>) -> Self {
-        Self { sessions }
+        Self {
+            sessions,
+            cancellation: None,
+        }
+    }
+
+    pub(crate) fn with_cancellation(
+        sessions: Arc<SessionManager>,
+        cancellation: CancellationToken,
+    ) -> Self {
+        Self {
+            sessions,
+            cancellation: Some(cancellation),
+        }
     }
 }
 
@@ -71,11 +85,12 @@ impl DylTools {
         request_id: Option<u64>,
     ) -> McpResult<Value> {
         self.sessions
-            .wait_events(
+            .wait_events_with_cancellation(
                 &session_id,
                 timeout_ms.unwrap_or(2000),
                 event_type.as_deref(),
                 request_id,
+                self.cancellation.as_ref(),
             )
             .map_err(|e| map_session_error("wait_event", e))
     }

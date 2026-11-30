@@ -10,8 +10,25 @@ use rmcp::{
     ErrorData as McpError,
 };
 
-use crate::session::SessionManager;
+use crate::session::{CancellationToken, SessionManager};
 use crate::tools;
+
+type ToolDispatchResult = Result<serde_json::Value, McpError>;
+
+async fn dispatch_blocking(
+    sessions: Arc<SessionManager>,
+    name: String,
+    args: serde_json::Value,
+) -> Result<ToolDispatchResult, tokio::task::JoinError> {
+    let cancellation = CancellationToken::new();
+    // 调用 future 被丢弃时 Drop 守卫会唤醒阻塞中的事件等待。
+    let _cancel_on_drop = cancellation.clone().cancel_on_drop();
+    tokio::task::spawn_blocking(move || {
+        let tools = tools::DylTools::with_cancellation(sessions, cancellation);
+        tools::dispatch_tool(&tools, &name, &args)
+    })
+    .await
+}
 
 pub struct DylServer {
     sessions: Arc<SessionManager>,
@@ -73,11 +90,9 @@ impl ServerHandler for DylServer {
             .unwrap_or(serde_json::Value::Null);
         let sessions = self.sessions.clone();
         async move {
-            let result = tokio::task::spawn_blocking(move || {
-                tools::dispatch_tool(&tools::DylTools::new(sessions), &name, &args)
-            })
-            .await
-            .map_err(|e| McpError::internal_error(format!("tool worker: {e}"), None))?;
+            let result = dispatch_blocking(sessions, name, args)
+                .await
+                .map_err(|e| McpError::internal_error(format!("tool worker: {e}"), None))?;
             match result {
                 Ok(v) => Ok(CallToolResult {
                     content: vec![Content::text(v.to_string())],
