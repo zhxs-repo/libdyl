@@ -152,6 +152,26 @@ fn audio_frame_pts_follows_packet_timebase() {
     assert!(last_secs > 0.2, "audio pts stuck near zero: {last_secs:?}");
 }
 
+fn decode_video_packets(mut decoder: FfmpegVideoDecoder, packets: &[Packet]) -> Vec<Option<i64>> {
+    let mut pts = Vec::new();
+    for packet in packets {
+        decoder.submit_packet(packet).expect("submit");
+        while let Some(frame) = decoder.receive_frame().expect("receive") {
+            pts.push(frame.pts);
+        }
+    }
+    decoder.send_eof().expect("send EOF");
+    loop {
+        match decoder.receive_frame() {
+            Ok(Some(frame)) => pts.push(frame.pts),
+            Ok(None) => break,
+            Err(error) if error.to_string().contains("End of file") => break,
+            Err(error) => panic!("drain failed: {error}"),
+        }
+    }
+    pts
+}
+
 /// 视频帧 PTS 是 Packet PTS 的透传：tick 值必须来自输入包，时间基必须是流时间基
 /// （旧实现把 avctx.pkt_timebase 缺失时硬编码为 1/90000，换算出的秒数是错的）
 #[test]
@@ -218,4 +238,46 @@ fn video_frame_pts_inherits_packet_timebase() {
     }
     assert!(timed >= 8, "decoded only {timed} timestamped video frames");
     assert!(prev.unwrap_or(0) > 0, "video pts should advance");
+}
+
+/// flush 自身必须恢复完整解码，不能依赖调用方记得关闭 NonReference discard。
+/// 这正是 exact seek 未到目标就切到 keyframe seek 时遗漏的状态转换。
+#[test]
+fn video_flush_restores_full_decode_after_nonref_skip() {
+    let Some(mut source) = open_sample() else {
+        return;
+    };
+    let video_idx = source.info().unwrap().video_stream_index.unwrap();
+    let mut packets = Vec::new();
+    while packets.len() < 96 {
+        match source.read_packet().expect("read") {
+            Some(packet) if packet.stream_index == video_idx => packets.push(packet),
+            Some(_) => {}
+            None => break,
+        }
+    }
+    assert!(
+        packets.len() >= 32,
+        "not enough video packets for regression"
+    );
+    assert!(
+        packets.iter().any(|packet| !packet.is_key),
+        "sample must contain non-reference packets"
+    );
+
+    let baseline_ctx = source.take_video_codec_context().expect("video ctx");
+    let baseline = FfmpegVideoDecoder::from_stream_context(baseline_ctx).expect("video decoder");
+    let expected = decode_video_packets(baseline, &packets);
+    assert!(expected.len() >= 32, "not enough decoded video frames");
+
+    let mut flushed_source = open_sample().expect("reopen sample file");
+    let flushed_ctx = flushed_source
+        .take_video_codec_context()
+        .expect("video ctx");
+    let mut decoder = FfmpegVideoDecoder::from_stream_context(flushed_ctx).expect("video decoder");
+    decoder.set_skip_nonref(true);
+    decoder.flush();
+    let actual = decode_video_packets(decoder, &packets);
+
+    assert_eq!(actual, expected, "flush left NonReference discard enabled");
 }

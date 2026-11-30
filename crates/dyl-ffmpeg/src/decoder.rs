@@ -18,7 +18,7 @@ pub trait VideoDecoder: Send {
     /// 内部滞留的尾部帧（B 帧重排缓冲）
     fn send_eof(&mut self) -> Result<()>;
 
-    /// 刷新解码器（seek 后调用）
+    /// 刷新解码器（seek 后调用）；必须恢复完整解码，不保留旧纪元的 discard 状态。
     fn flush(&mut self);
 
     /// seek pre-roll 期间跳过非参考帧（B帧）的解码，加速 seek 响应。
@@ -782,6 +782,9 @@ impl VideoDecoder for FfmpegVideoDecoder {
     fn flush(&mut self) {
         if let Some(dec) = self.decoder.as_mut() {
             dec.flush();
+            // flush 代表新旧播放纪元无关；exact seek 的 NonReference discard
+            // 不得跨到 keyframe seek，否则后续 B 帧会被永久丢弃。
+            dec.skip_frame(ffmpeg_next::Discard::Default);
         }
         // seek 造成的卡顿不该和旧窗口累计到一起
         self.fallback.reset_window();
