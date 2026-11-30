@@ -42,12 +42,19 @@ mod aaudio_sys {
 
     pub const AAUDIO_SHARING_MODE_SHARED: aaudio_sharing_mode_t = 0;
 
-    pub const AAUDIO_STREAM_STATE_OPEN: aaudio_stream_state_t = 1;
+    // 与 NDK AAudio.h 的 aaudio_stream_state_t 一致（UNINITIALIZED = 0 起算）
+    pub const AAUDIO_STREAM_STATE_UNKNOWN: aaudio_stream_state_t = 1;
+    pub const AAUDIO_STREAM_STATE_OPEN: aaudio_stream_state_t = 2;
+    pub const AAUDIO_STREAM_STATE_STARTING: aaudio_stream_state_t = 3;
     pub const AAUDIO_STREAM_STATE_STARTED: aaudio_stream_state_t = 4;
-    pub const AAUDIO_STREAM_STATE_PAUSED: aaudio_stream_state_t = 5;
-    pub const AAUDIO_STREAM_STATE_STOPPED: aaudio_stream_state_t = 7;
-    pub const AAUDIO_STREAM_STATE_CLOSING: aaudio_stream_state_t = 8;
-    pub const AAUDIO_STREAM_STATE_CLOSED: aaudio_stream_state_t = 9;
+    pub const AAUDIO_STREAM_STATE_PAUSING: aaudio_stream_state_t = 5;
+    pub const AAUDIO_STREAM_STATE_PAUSED: aaudio_stream_state_t = 6;
+    pub const AAUDIO_STREAM_STATE_FLUSHING: aaudio_stream_state_t = 7;
+    pub const AAUDIO_STREAM_STATE_FLUSHED: aaudio_stream_state_t = 8;
+    pub const AAUDIO_STREAM_STATE_STOPPING: aaudio_stream_state_t = 9;
+    pub const AAUDIO_STREAM_STATE_STOPPED: aaudio_stream_state_t = 10;
+    pub const AAUDIO_STREAM_STATE_CLOSING: aaudio_stream_state_t = 11;
+    pub const AAUDIO_STREAM_STATE_CLOSED: aaudio_stream_state_t = 12;
 
     pub const AAUDIO_CALLBACK_RESULT_CONTINUE: aaudio_data_callback_result_t = 0;
     pub const AAUDIO_CALLBACK_RESULT_STOP: aaudio_data_callback_result_t = 1;
@@ -163,11 +170,22 @@ mod aaudio_sys {
 
         pub fn AAudioStream_getState(stream: *mut AAudioStream) -> aaudio_stream_state_t;
 
+        pub fn AAudioStream_waitForStateChange(
+            stream: *mut AAudioStream,
+            inputState: aaudio_stream_state_t,
+            nextState: *mut aaudio_stream_state_t,
+            timeoutNanoseconds: i64,
+        ) -> aaudio_result_t;
+
         pub fn AAudioStream_getSampleRate(stream: *mut AAudioStream) -> i32;
 
         pub fn AAudioStream_getChannelCount(stream: *mut AAudioStream) -> i32;
 
         pub fn AAudioStream_getFramesPerBurst(stream: *mut AAudioStream) -> i32;
+
+        pub fn AAudioStream_getFramesRead(stream: *mut AAudioStream) -> i64;
+
+        pub fn AAudioStream_getFramesWritten(stream: *mut AAudioStream) -> i64;
 
         pub fn AAudioStream_write(
             stream: *mut AAudioStream,
@@ -181,6 +199,7 @@ mod aaudio_sys {
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use dyl_core::{AudioFormat, ChannelLayout, DylError, Result};
 use dyl_ffmpeg::AudioFrame;
@@ -191,6 +210,8 @@ use crate::traits::AudioOutput;
 
 /// AAudio ring buffer 容量上限：约 1 秒的立体声 48kHz 采样
 const MAX_BUFFER_SAMPLES: usize = 48000 * 2;
+const STATE_TIMEOUT: Duration = Duration::from_secs(1);
+const BUFFERED_WRITE_TIMEOUT: Duration = Duration::from_millis(10);
 
 /// AAudio 音频输出实现（仅 Android）
 ///
@@ -272,6 +293,136 @@ impl AaudioOutput {
         let src_frames = frame.samples.len() / src_ch;
         self.converter
             .frames_for(src_frames, self.speed.load(Ordering::Relaxed))
+    }
+
+    fn wait_for_state(
+        stream: *mut aaudio_sys::AAudioStream,
+        target: aaudio_sys::aaudio_stream_state_t,
+    ) -> Result<()> {
+        let deadline = Instant::now() + STATE_TIMEOUT;
+        let mut input = unsafe { aaudio_sys::AAudioStream_getState(stream) };
+        loop {
+            if input == target {
+                return Ok(());
+            }
+            if matches!(
+                input,
+                aaudio_sys::AAUDIO_STREAM_STATE_CLOSING | aaudio_sys::AAUDIO_STREAM_STATE_CLOSED
+            ) {
+                return Err(DylError::Audio(format!(
+                    "AAudio stream closed while waiting for state {target}, got {input}"
+                )));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(DylError::Audio(format!(
+                    "AAudio stream timed out waiting for state {target}, got {input}"
+                )));
+            }
+            let mut next = input;
+            let result = unsafe {
+                aaudio_sys::AAudioStream_waitForStateChange(
+                    stream,
+                    input,
+                    &mut next,
+                    remaining.as_nanos().min(i64::MAX as u128) as i64,
+                )
+            };
+            if result != aaudio_sys::AAUDIO_OK {
+                return Err(DylError::Audio(format!(
+                    "AAudioStream_waitForStateChange({target}) failed: {result}"
+                )));
+            }
+            input = next;
+        }
+    }
+
+    fn start_stream(stream: *mut aaudio_sys::AAudioStream) -> Result<()> {
+        let result = unsafe { aaudio_sys::AAudioStream_requestStart(stream) };
+        if result != aaudio_sys::AAUDIO_OK {
+            return Err(DylError::Audio(format!(
+                "AAudioStream_requestStart failed: {result}"
+            )));
+        }
+        Self::wait_for_state(stream, aaudio_sys::AAUDIO_STREAM_STATE_STARTED)
+    }
+
+    fn pause_stream(stream: *mut aaudio_sys::AAudioStream) -> Result<()> {
+        let result = unsafe { aaudio_sys::AAudioStream_requestPause(stream) };
+        if result != aaudio_sys::AAUDIO_OK {
+            return Err(DylError::Audio(format!(
+                "AAudioStream_requestPause failed: {result}"
+            )));
+        }
+        Self::wait_for_state(stream, aaudio_sys::AAUDIO_STREAM_STATE_PAUSED)
+    }
+
+    fn stop_stream(stream: *mut aaudio_sys::AAudioStream) -> Result<()> {
+        if unsafe { aaudio_sys::AAudioStream_getState(stream) }
+            == aaudio_sys::AAUDIO_STREAM_STATE_STOPPED
+        {
+            return Ok(());
+        }
+        let result = unsafe { aaudio_sys::AAudioStream_requestStop(stream) };
+        if result != aaudio_sys::AAUDIO_OK {
+            return Err(DylError::Audio(format!(
+                "AAudioStream_requestStop failed: {result}"
+            )));
+        }
+        Self::wait_for_state(stream, aaudio_sys::AAUDIO_STREAM_STATE_STOPPED)
+    }
+
+    fn write_buffer(&mut self, timeout: Duration) -> Result<()> {
+        let Some(stream) = self.stream else {
+            return Ok(());
+        };
+        let out_ch = self.converter.mix().out_ch().max(1);
+        let burst = unsafe { aaudio_sys::AAudioStream_getFramesPerBurst(stream) }.max(1) as usize;
+        let max_frames = burst * 4;
+        let vol = f32::from_bits(self.volume.load(std::sync::atomic::Ordering::Relaxed));
+        let mut buf = self.buffer.lock();
+        let mut device = std::mem::take(&mut self.device_scratch);
+        let deadline = Instant::now() + timeout;
+        let mut result = Ok(());
+
+        loop {
+            let writable_frames = (buf.len() / out_ch).min(max_frames);
+            if writable_frames == 0 {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let sample_count = writable_frames * out_ch;
+            device.clear();
+            device.extend(buf.iter().take(sample_count).map(|s| *s * vol));
+            let written = unsafe {
+                aaudio_sys::AAudioStream_write(
+                    stream,
+                    device.as_ptr() as *const std::ffi::c_void,
+                    writable_frames as i32,
+                    remaining.as_nanos().min(i64::MAX as u128) as i64,
+                )
+            };
+            if written > 0 {
+                let frames = (written as usize).min(writable_frames);
+                for _ in 0..frames * out_ch {
+                    buf.pop_front();
+                }
+            } else if written < 0 {
+                self.needs_reinit.store(true, Ordering::Release);
+                result = Err(DylError::Audio(format!(
+                    "AAudioStream_write error: {written}"
+                )));
+                break;
+            } else {
+                break;
+            }
+        }
+
+        self.device_scratch = device;
+        result
     }
 }
 
@@ -381,14 +532,10 @@ impl AudioOutput for AaudioOutput {
                 }
             }
 
-            // 启动流
-            let result = aaudio_sys::AAudioStream_requestStart(stream);
-            if result != aaudio_sys::AAUDIO_OK {
+            // 启动流并等待异步状态落地后才允许写入。
+            if let Err(error) = Self::start_stream(stream) {
                 aaudio_sys::AAudioStream_close(stream);
-                return Err(DylError::Audio(format!(
-                    "AAudioStream_requestStart failed: {}",
-                    result
-                )));
+                return Err(error);
             }
 
             self.stream = Some(stream);
@@ -421,71 +568,27 @@ impl AudioOutput for AaudioOutput {
         self.converter
             .convert(frame, self.speed.load(Ordering::Relaxed), &mut self.scratch);
 
-        let mut buf = self.buffer.lock();
-        buf.extend(self.scratch.iter().copied());
+        {
+            let mut buf = self.buffer.lock();
+            buf.extend(self.scratch.iter().copied());
 
-        // Ring buffer 上限保护：按整帧丢弃保持交错布局的声道对齐。
-        // 逐个 pop 会把左右声道错位，之后的音频全部变成噪声
-        let excess = buf.len().saturating_sub(MAX_BUFFER_SAMPLES);
-        let dropped_samples = excess - excess % out_ch;
-        if dropped_samples > 0 {
-            buf.drain(..dropped_samples);
-            tracing::warn!("AaudioOutput: 缓冲超限，丢弃 {dropped_samples} 个采样");
-        }
-
-        // 从 buffer 写入 AAudio stream：
-        // 带超时写入并只消费成功写入的部分，未写完的采样留在 buffer 等下轮，
-        // 避免旧实现"全量 pop + timeout=0 非阻塞写"造成的数据丢弃与周期性静音。
-        // 必须在一次调用里把装得下的都写进去：解码帧（FLAC 4096 采样/帧）远大于
-        // 一次 burst，只写 burst*4 会让设备长期欠载，最终被 AudioFlinger 以
-        // BUFFER TIMEOUT 移出活跃列表而彻底停摆。
-        if let Some(stream) = self.stream {
-            let vol = f32::from_bits(self.volume.load(std::sync::atomic::Ordering::Relaxed));
-
-            let burst =
-                unsafe { aaudio_sys::AAudioStream_getFramesPerBurst(stream) }.max(1) as usize;
-            let max_frames = burst * 4;
-
-            // 复用设备 scratch：音频路径上不允许逐帧分配（技术债文档 2.4）
-            let mut device = std::mem::take(&mut self.device_scratch);
-            loop {
-                let writable_frames = (buf.len() / out_ch).min(max_frames);
-                if writable_frames == 0 {
-                    break;
-                }
-                let sample_count = writable_frames * out_ch;
-                device.clear();
-                device.extend(buf.iter().take(sample_count).map(|s| *s * vol));
-
-                // 100ms 超时：阻塞至写完或超时，partial write 由残余保留兜底
-                let written = unsafe {
-                    aaudio_sys::AAudioStream_write(
-                        stream,
-                        device.as_ptr() as *const std::ffi::c_void,
-                        writable_frames as i32,
-                        100_000_000,
-                    )
-                };
-                if written > 0 {
-                    let frames = (written as usize).min(writable_frames);
-                    for _ in 0..frames * out_ch {
-                        buf.pop_front();
-                    }
-                    // 只写了一部分说明设备已满，剩下的留到下一轮
-                    if frames < writable_frames {
-                        break;
-                    }
-                } else {
-                    if written < 0 {
-                        tracing::warn!("AaudioOutput: AAudioStream_write error: {written}");
-                    }
-                    break;
-                }
+            // Ring buffer 上限保护：按整帧丢弃保持交错布局的声道对齐。
+            // 逐个 pop 会把左右声道错位，之后的音频全部变成噪声
+            let excess = buf.len().saturating_sub(MAX_BUFFER_SAMPLES);
+            let dropped_samples = excess - excess % out_ch;
+            if dropped_samples > 0 {
+                buf.drain(..dropped_samples);
+                tracing::warn!("AaudioOutput: 缓冲超限，丢弃 {dropped_samples} 个采样");
             }
-            self.device_scratch = device;
         }
 
-        Ok(())
+        // 一次 burst 装不下整帧时继续写，直到本帧全部提交或 100ms 预算耗尽。
+        // 残余采样由 write_buffered 在后续循环和 EOF 排空时继续推送。
+        self.write_buffer(Duration::from_millis(100))
+    }
+
+    fn write_buffered(&mut self) -> Result<()> {
+        self.write_buffer(BUFFERED_WRITE_TIMEOUT)
     }
 
     fn set_volume(&mut self, volume: f32) {
@@ -508,24 +611,14 @@ impl AudioOutput for AaudioOutput {
     /// 冻结设备消费：不暂停的话缓冲里的旧采样会在"已暂停"期间继续放完
     fn pause(&mut self) -> Result<()> {
         if let Some(stream) = self.stream {
-            let result = unsafe { aaudio_sys::AAudioStream_requestPause(stream) };
-            if result != aaudio_sys::AAUDIO_OK {
-                return Err(DylError::Audio(format!(
-                    "AAudioStream_requestPause failed: {result}"
-                )));
-            }
+            Self::pause_stream(stream)?;
         }
         Ok(())
     }
 
     fn resume(&mut self) -> Result<()> {
         if let Some(stream) = self.stream {
-            let result = unsafe { aaudio_sys::AAudioStream_requestStart(stream) };
-            if result != aaudio_sys::AAUDIO_OK {
-                return Err(DylError::Audio(format!(
-                    "AAudioStream_requestStart failed: {result}"
-                )));
-            }
+            Self::start_stream(stream)?;
         }
         Ok(())
     }
@@ -541,22 +634,29 @@ impl AudioOutput for AaudioOutput {
         // 开头混进几十毫秒的旧音频
         self.converter.reset();
         if let Some(stream) = self.stream {
-            unsafe {
-                let stop = aaudio_sys::AAudioStream_requestStop(stream);
-                if stop != aaudio_sys::AAUDIO_OK {
-                    tracing::warn!("AaudioOutput: flush requestStop failed: {stop}");
-                }
-                let start = aaudio_sys::AAudioStream_requestStart(stream);
-                if start != aaudio_sys::AAUDIO_OK {
-                    tracing::warn!("AaudioOutput: flush requestStart failed: {start}");
-                }
+            if let Err(error) = Self::stop_stream(stream) {
+                tracing::warn!("AaudioOutput: flush stop failed: {error}");
+                self.needs_reinit.store(true, Ordering::Release);
+                return;
+            }
+            if let Err(error) = Self::start_stream(stream) {
+                tracing::warn!("AaudioOutput: flush start failed: {error}");
+                self.needs_reinit.store(true, Ordering::Release);
             }
         }
     }
 
-    /// EOF 排空判定：本地缓冲是否还有未写入设备的采样
+    /// EOF 排空判定：本地缓冲和设备队列都必须清空。
     fn has_pending_audio(&self) -> bool {
-        !self.buffer.lock().is_empty()
+        if !self.buffer.lock().is_empty() {
+            return true;
+        }
+        let Some(stream) = self.stream else {
+            return false;
+        };
+        let written = unsafe { aaudio_sys::AAudioStream_getFramesWritten(stream) };
+        let read = unsafe { aaudio_sys::AAudioStream_getFramesRead(stream) };
+        written < 0 || read < 0 || written > read
     }
 
     /// 注入播放速率的共享 Arc（由 Pipeline 在 start 时调用）
@@ -574,9 +674,13 @@ impl AudioOutput for AaudioOutput {
     fn reinit(&mut self) -> Result<()> {
         tracing::info!("AaudioOutput::reinit: rebuilding after device change");
         if let Some(stream) = self.stream.take() {
-            unsafe {
-                aaudio_sys::AAudioStream_requestStop(stream);
-                aaudio_sys::AAudioStream_close(stream);
+            let stop_result = Self::stop_stream(stream);
+            let close_result = unsafe { aaudio_sys::AAudioStream_close(stream) };
+            stop_result?;
+            if close_result != aaudio_sys::AAUDIO_OK {
+                return Err(DylError::Audio(format!(
+                    "AAudioStream_close failed: {close_result}"
+                )));
             }
         }
         self.buffer.lock().clear();
@@ -602,8 +706,8 @@ impl Drop for AaudioOutput {
         tracing::info!("AaudioOutput::drop");
         if let Some(stream) = self.stream.take() {
             unsafe {
-                aaudio_sys::AAudioStream_requestStop(stream);
-                aaudio_sys::AAudioStream_close(stream);
+                let _ = Self::stop_stream(stream);
+                let _ = aaudio_sys::AAudioStream_close(stream);
             }
         }
     }

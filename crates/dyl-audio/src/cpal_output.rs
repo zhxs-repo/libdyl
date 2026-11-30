@@ -1,12 +1,13 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::clock::AudioClock;
 use crate::resample::AudioConverter;
 use crate::traits::AudioOutput;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::SampleFormat;
+use cpal::{SampleFormat, StreamInstant};
 use dyl_core::{AudioFormat, ChannelLayout, DylError, Result};
 use dyl_ffmpeg::AudioFrame;
 use parking_lot::Mutex;
@@ -32,6 +33,8 @@ pub struct CpalOutput {
     scratch: Vec<f32>,
     /// 设备变化标志：cpal error callback 设置，audio_output_loop 检测并调用 reinit
     needs_reinit: Arc<AtomicBool>,
+    /// 回调时间戳：本地 ring 空不代表设备队列已播完
+    device_tail: Arc<Mutex<DeviceTail>>,
     /// 源格式：reinit 时用它们重新初始化，布局不能丢
     src_sample_rate: u32,
     src_channels: u32,
@@ -40,6 +43,32 @@ pub struct CpalOutput {
 
 /// Ring buffer 容量上限：约 1 秒的立体声 48kHz 采样
 const MAX_BUFFER_SAMPLES: usize = 48000 * 2;
+
+#[derive(Default)]
+struct DeviceTail {
+    audio_end: Option<StreamInstant>,
+    latest_playback_start: Option<StreamInstant>,
+}
+
+fn record_playback(
+    tail: &Mutex<DeviceTail>,
+    playback: StreamInstant,
+    frames: u64,
+    sample_rate: u32,
+    had_audio: bool,
+) {
+    let duration = if sample_rate > 0 {
+        Duration::from_secs_f64(frames as f64 / sample_rate as f64)
+    } else {
+        Duration::ZERO
+    };
+    let end = playback.checked_add(duration).unwrap_or(playback);
+    let mut tail = tail.lock();
+    tail.latest_playback_start = Some(playback);
+    if had_audio {
+        tail.audio_end = Some(end);
+    }
+}
 
 // SAFETY: CpalOutput is only used from a dedicated audio thread.
 // The cpal::Stream is not accessed concurrently.
@@ -58,6 +87,7 @@ impl CpalOutput {
             converter: AudioConverter::new(0, 1, 0, 1),
             scratch: Vec::new(),
             needs_reinit: Arc::new(AtomicBool::new(false)),
+            device_tail: Arc::new(Mutex::new(DeviceTail::default())),
             src_sample_rate: 0,
             src_channels: 0,
             src_layout: ChannelLayout::Unspecified,
@@ -153,22 +183,40 @@ impl AudioOutput for CpalOutput {
         let volume = self.volume.clone();
         // 设备每次取走的帧数记入主时钟：位置 = 写入终点 − 尚未播放的时长
         let out_channels = config.channels.max(1) as usize;
+        let sample_rate = config.sample_rate;
         let clock_f32 = self.clock.clone();
         let clock_i16 = self.clock.clone();
         let needs_reinit_f32 = self.needs_reinit.clone();
         let needs_reinit_i16 = self.needs_reinit.clone();
+        let device_tail_f32 = Arc::new(Mutex::new(DeviceTail::default()));
+        let device_tail_i16 = device_tail_f32.clone();
+        self.device_tail = device_tail_f32.clone();
 
         // 根据设备支持的采样格式构建流
         let stream = match device_format {
             SampleFormat::F32 => device.build_output_stream(
                 config,
-                move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
+                move |data: &mut [f32], info: &cpal::OutputCallbackInfo| {
                     let vol = f32::from_bits(volume.load(std::sync::atomic::Ordering::Relaxed));
                     let mut buf = buffer.lock();
+                    let mut had_audio = false;
                     for sample in data.iter_mut() {
-                        *sample = buf.pop_front().unwrap_or(0.0) * vol;
+                        if let Some(value) = buf.pop_front() {
+                            *sample = value * vol;
+                            had_audio = true;
+                        } else {
+                            *sample = 0.0;
+                        }
                     }
-                    clock_f32.on_consume((data.len() / out_channels) as u64);
+                    let frames = (data.len() / out_channels) as u64;
+                    clock_f32.on_consume(frames);
+                    record_playback(
+                        &device_tail_f32,
+                        info.timestamp().playback,
+                        frames,
+                        sample_rate,
+                        had_audio,
+                    );
                 },
                 move |err| {
                     tracing::error!("cpal output stream error: {}", err);
@@ -178,14 +226,27 @@ impl AudioOutput for CpalOutput {
             ),
             SampleFormat::I16 => device.build_output_stream(
                 config,
-                move |data: &mut [i16], _: &cpal::OutputCallbackInfo| {
+                move |data: &mut [i16], info: &cpal::OutputCallbackInfo| {
                     let vol = f32::from_bits(volume.load(std::sync::atomic::Ordering::Relaxed));
                     let mut buf = buffer.lock();
+                    let mut had_audio = false;
                     for sample in data.iter_mut() {
-                        let s = buf.pop_front().unwrap_or(0.0) * vol;
-                        *sample = (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+                        if let Some(value) = buf.pop_front() {
+                            *sample = (value.clamp(-1.0, 1.0) * vol * i16::MAX as f32) as i16;
+                            had_audio = true;
+                        } else {
+                            *sample = 0;
+                        }
                     }
-                    clock_i16.on_consume((data.len() / out_channels) as u64);
+                    let frames = (data.len() / out_channels) as u64;
+                    clock_i16.on_consume(frames);
+                    record_playback(
+                        &device_tail_i16,
+                        info.timestamp().playback,
+                        frames,
+                        sample_rate,
+                        had_audio,
+                    );
                 },
                 move |err| {
                     tracing::error!("cpal output stream error: {}", err);
@@ -305,10 +366,18 @@ impl AudioOutput for CpalOutput {
         // 开头混进几十毫秒的旧音频
         self.converter.reset();
         self.clock.reset();
+        *self.device_tail.lock() = DeviceTail::default();
     }
 
     fn has_pending_audio(&self) -> bool {
-        !self.buffer.lock().is_empty()
+        if !self.buffer.lock().is_empty() {
+            return true;
+        }
+        let tail = self.device_tail.lock();
+        match (tail.audio_end, tail.latest_playback_start) {
+            (Some(audio_end), Some(latest_playback_start)) => latest_playback_start < audio_end,
+            _ => false,
+        }
     }
 
     fn set_speed_arc(&mut self, speed: Arc<AtomicU32>) {
@@ -502,5 +571,31 @@ mod tests {
             "新增未播采样只推迟位置，基准 PTS 不得变成 0：{before} → {after}"
         );
         assert!(after > 4.0, "基准仍是 5.5s 结束位置，got {after}");
+    }
+
+    #[test]
+    fn eof_waits_for_the_device_queue_not_only_the_ring() {
+        let output = CpalOutput::new();
+        output.buffer.lock().push_back(0.0);
+        assert!(output.has_pending_audio());
+        output.buffer.lock().clear();
+
+        record_playback(&output.device_tail, StreamInstant::ZERO, 480, 48_000, true);
+        assert!(
+            output.has_pending_audio(),
+            "回调取走最后一帧后，设备队列仍未播完"
+        );
+
+        record_playback(
+            &output.device_tail,
+            StreamInstant::from_millis(10),
+            480,
+            48_000,
+            false,
+        );
+        assert!(
+            !output.has_pending_audio(),
+            "静音回调的播放时刻越过尾帧结束点后才可退出"
+        );
     }
 }

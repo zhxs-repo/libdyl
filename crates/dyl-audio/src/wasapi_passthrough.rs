@@ -281,6 +281,15 @@ impl AudioOutput for WasapiPassthroughOutput {
         self.clock.reset();
     }
 
+    fn has_pending_audio(&self) -> bool {
+        let Some(client) = &self.client else {
+            return false;
+        };
+        unsafe { client.GetCurrentPadding() }
+            .map(|padding| padding > 0)
+            .unwrap_or(true)
+    }
+
     fn set_speed_arc(&mut self, _speed: Arc<AtomicU32>) {
         // 比特流不能变速不变调；宿主应把变速请求映射为 PCM 模式。
         tracing::warn!("WASAPI passthrough ignores speed changes");
