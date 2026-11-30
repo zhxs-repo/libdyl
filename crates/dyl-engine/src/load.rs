@@ -1,8 +1,9 @@
-//! `dyl-load` worker — 打开文件、读媒体信息、首次加载字体、创建并启动 pipeline。
+//! `dyl-load` worker — 打开文件、读媒体信息、准备字体/解码器/音频设备。
 //!
-//! 控制线程只接收结果；文件 I/O、进程内解码线程的创建与 GPU 无关的初始化都在
-//! 这里完成，因此 `load_file` 命令永不阻塞控制线程。
+//! worker 只产生 job-local 的 [`PreparedPipeline`]；共享 overlay/output/GPU 标志
+//! 由控制线程在 generation/request_id 校验后提交，过期结果直接丢弃。
 
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use dyl_core::contract::{
@@ -13,7 +14,7 @@ use dyl_core::{AudioInfo, VideoInfo};
 use dyl_ffmpeg::{
     AudioCodecId, Demuxer, FfmpegDemuxer, StreamTrack, TrackKind, TrackSelection, VideoCodecId,
 };
-use dyl_pipeline::Pipeline;
+use dyl_pipeline::{Pipeline, PreparedPipeline};
 
 use crate::engine::{ControlMsg, EngineShared};
 use crate::error::EngineError;
@@ -56,15 +57,16 @@ pub(crate) struct LoadReady {
     pub purpose: LoadPurpose,
     pub source: String,
     pub session: u64,
-    pub pipeline: Arc<Pipeline>,
+    pub prepared: Option<PreparedPipeline>,
     pub media: MediaInfo,
     pub duration_ms: u64,
+    pub system_font: Option<Arc<Vec<u8>>>,
     pub font_missing: bool,
     pub chapters: Vec<dyl_core::contract::Chapter>,
 }
 
 pub(crate) enum LoadOutcome {
-    Ready(LoadReady),
+    Ready(Box<LoadReady>),
     Failed {
         generation: u64,
         request_id: u64,
@@ -78,11 +80,13 @@ pub(crate) fn spawn(shared: Arc<EngineShared>, job: LoadJob) {
     let fallback = (job.generation, job.request_id, job.op, job.purpose);
     let worker_shared = shared.clone();
     let trace_id = shared.trace_id;
+    let trace = crate::engine::worker_span(trace_id);
     let spawned = std::thread::Builder::new()
         .name(format!("dyl-load-{trace_id}"))
         .spawn(move || {
+            let _trace = trace.enter();
             let outcome = match build(&worker_shared, &job) {
-                Ok(ready) => LoadOutcome::Ready(ready),
+                Ok(ready) => LoadOutcome::Ready(Box::new(ready)),
                 Err(error) => LoadOutcome::Failed {
                     generation: job.generation,
                     request_id: job.request_id,
@@ -130,7 +134,7 @@ fn build(shared: &Arc<EngineShared>, job: &LoadJob) -> Result<LoadReady, EngineE
     // 先建 pipeline 再打开来源：demuxer 的阻塞 IO 观察它的 shutdown 标志，
     // 播放中 stop/destroy 不会被卡到 rw_timeout。加载阶段这次 open 还没有
     // 控制线程可知的 pipeline，中断位无人置位，网络连接由 rw_timeout（15s）兜底
-    let mut pipeline =
+    let pipeline =
         Pipeline::new_with_trace_id(shared.pipe_tx.clone(), job.session, shared.trace_id);
     pipeline.pause();
 
@@ -146,16 +150,23 @@ fn build(shared: &Arc<EngineShared>, job: &LoadJob) -> Result<LoadReady, EngineE
         .cloned()
         .ok_or_else(|| EngineError::new(dyl_core::contract::ErrorCode::Demux, "no media info"))?;
 
-    match job.purpose {
-        LoadPurpose::LoadFile => shared.overlays.reset_for_new_media(),
-        // 同一文件重开：外挂字幕与弹幕留着，内嵌字幕事件由新管线重新喂
-        LoadPurpose::RestartPlay
-        | LoadPurpose::RestartSeek
-        | LoadPurpose::SwitchTrack
-        | LoadPurpose::SwitchDecode => shared.overlays.reset_embedded_subtitle(),
-    }
-    let font_missing = shared.overlays.ensure_font(&shared.font_loaded);
-    shared.output.set_overlays(shared.overlays.overlays());
+    let font_loaded = shared.font_loaded.load(Ordering::Acquire);
+    let system_font = shared.font_data.lock().clone().or_else(|| {
+        if font_loaded {
+            None
+        } else {
+            dyl_subtitle::load_system_font().map(Arc::new)
+        }
+    });
+    let font_missing = system_font.is_none();
+    let embedded_fonts = demuxer.take_embedded_fonts();
+    let prepared_fonts = dyl_subtitle::SubtitleEngine::prepare_fonts(
+        system_font.as_deref().map(|data| data.to_vec()),
+        embedded_fonts
+            .into_iter()
+            .map(|font| (font.name, font.data))
+            .collect(),
+    );
 
     let media = build_media(&info);
     let duration_secs = if info.duration.is_finite() {
@@ -194,20 +205,17 @@ fn build(shared: &Arc<EngineShared>, job: &LoadJob) -> Result<LoadReady, EngineE
         job.decode_mode
     };
 
-    pipeline.start(
+    let prepared = pipeline.prepare(
         &job.source,
         Box::new(demuxer) as Box<dyn Demuxer>,
-        shared.output.clone(),
         duration_secs,
         video_info,
         audio_info,
         Some(shared.overlays.subtitle.clone()),
+        Some(prepared_fonts),
         decode_policy(effective_decode_mode),
         gpu_device,
     )?;
-
-    // 存储管线的 gpu_texture_disabled 标志，供 reattach 时传给新 renderer
-    *shared.gpu_texture_disabled.lock() = Some(pipeline.gpu_texture_disabled_flag());
 
     let chapters = build_chapters(&info);
 
@@ -218,9 +226,10 @@ fn build(shared: &Arc<EngineShared>, job: &LoadJob) -> Result<LoadReady, EngineE
         purpose: job.purpose,
         source: job.source.clone(),
         session: job.session,
-        pipeline: Arc::new(pipeline),
+        prepared: Some(prepared),
         media,
         duration_ms,
+        system_font,
         font_missing,
         chapters,
     })

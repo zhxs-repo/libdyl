@@ -6,6 +6,7 @@
 //!   - 最后一个请求必然是 ok（不会被后续请求合并掉）
 //!   - 播放中：位置收敛到最后一个 actual_ms 且不回跳
 //!   - 暂停中：位置精确等于最后一个 actual_ms 且冻结
+//!   - exact/keyframe 混合序列不残留旧代帧或 NonReference discard
 //!
 //! 运行: `cargo run --release --example seek_storm -p dyl-ffi -- test_video.mp4 [count]`
 
@@ -46,13 +47,18 @@ struct StormStats {
     errors: Vec<String>,
 }
 
-fn submit_seek(engine: &Engine, position_ms: u64) -> u64 {
+fn storm_mode(index: usize, count: usize) -> SeekMode {
+    if index + 1 == count || index % 2 == 1 {
+        SeekMode::Exact
+    } else {
+        SeekMode::Keyframe
+    }
+}
+
+fn submit_seek(engine: &Engine, position_ms: u64, mode: SeekMode) -> u64 {
     let deadline = Instant::now() + PER_COMMAND_TIMEOUT;
     loop {
-        match engine.command(CommandEnvelope::new(Command::Seek {
-            position_ms,
-            mode: SeekMode::Exact,
-        })) {
+        match engine.command(CommandEnvelope::new(Command::Seek { position_ms, mode })) {
             Ok(request_id) => return request_id,
             // 队列只有 64 格：风暴期间 `try_send` 满了就退避重试，
             // 这本身就是验收项的一部分（Busy 不能变成丢命令）。
@@ -231,8 +237,9 @@ fn main() {
     let mut accepted: HashSet<u64> = HashSet::new();
     let mut order: Vec<u64> = Vec::with_capacity(count);
     let storm_start = Instant::now();
-    for _ in 0..count {
-        let id = submit_seek(&engine, rng.next() % storm_range);
+    for index in 0..count {
+        let mode = storm_mode(index, count);
+        let id = submit_seek(&engine, rng.next() % storm_range, mode);
         accepted.insert(id);
         order.push(id);
     }
@@ -381,8 +388,9 @@ fn main() {
     let paused_count = (count / 4).max(50);
     let mut paused_accepted: HashSet<u64> = HashSet::new();
     let mut paused_order: Vec<u64> = Vec::with_capacity(paused_count);
-    for _ in 0..paused_count {
-        let id = submit_seek(&engine, rng.next() % storm_range);
+    for index in 0..paused_count {
+        let mode = storm_mode(index, paused_count);
+        let id = submit_seek(&engine, rng.next() % storm_range, mode);
         paused_accepted.insert(id);
         paused_order.push(id);
     }

@@ -1,12 +1,11 @@
 //! 字幕/弹幕引擎归 engine 所有：pipeline 只拿字幕引擎做 feed，
 //! 输出层通过 `SharedOverlay` 共享同一实例。
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use dyl_danmaku::{DanmakuConfig, DanmakuEngine};
+use dyl_danmaku::{DanmakuConfig, DanmakuEngine, DanmakuItem, PreparedDanmaku};
 use dyl_render::{Overlay, SharedOverlay};
-use dyl_subtitle::{SubtitleConfig, SubtitleEngine};
+use dyl_subtitle::{parser::ParsedSubtitleData, SubtitleConfig, SubtitleEngine};
 use parking_lot::Mutex;
 
 use crate::error::EngineError;
@@ -26,6 +25,11 @@ pub(crate) enum OverlayKind {
     Danmaku,
 }
 
+pub(crate) enum PreparedOverlay {
+    Subtitle(ParsedSubtitleData),
+    Danmaku(PreparedDanmaku),
+}
+
 pub(crate) struct OverlayEngines {
     pub subtitle: Arc<Mutex<SubtitleEngine>>,
     pub danmaku: Arc<Mutex<DanmakuEngine>>,
@@ -39,23 +43,8 @@ impl OverlayEngines {
         }
     }
 
-    /// 首次加载系统字体；返回 `true` 表示系统里找不到可用字体。
-    pub(crate) fn ensure_font(&self, loaded: &AtomicBool) -> bool {
-        if loaded.load(Ordering::Acquire) {
-            return false;
-        }
-        match dyl_subtitle::load_system_font() {
-            Some(font) => {
-                self.subtitle.lock().set_font(font.clone());
-                self.danmaku.lock().set_font(font);
-                loaded.store(true, Ordering::Release);
-                // 样式表里的 `Fontname` 要查系统字体索引，扫目录是几十到几百毫秒的
-                // 活。这里是加载线程，必须在这儿预热，不能让渲染线程第一次命中时卡一帧。
-                self.subtitle.lock().prepare_system_fonts();
-                false
-            }
-            None => true,
-        }
+    pub(crate) fn install_danmaku_font(&self, font_data: &[u8]) {
+        self.danmaku.lock().set_font(font_data.to_vec());
     }
 
     /// 换文件：字幕与弹幕都回到未加载状态（可见性设置保留）。
@@ -116,20 +105,34 @@ impl OverlayEngines {
         self.danmaku.lock().shared_state().lock().opacity = opacity as f32 / 100.0;
     }
 
-    pub(crate) fn load_subtitle(&self, path: &str) -> Result<usize, EngineError> {
-        self.subtitle
-            .lock()
-            .load_from_file(path)
-            .map_err(EngineError::from)?;
-        Ok(self.subtitle.lock().shared_state().lock().events.len())
+    pub(crate) fn prepare_subtitle(path: &str) -> Result<ParsedSubtitleData, EngineError> {
+        dyl_subtitle::parse_subtitle_file(path).map_err(EngineError::from)
     }
 
-    pub(crate) fn load_danmaku(&self, path: &str) -> Result<usize, EngineError> {
-        self.danmaku
-            .lock()
-            .load_from_file(path)
-            .map_err(EngineError::from)?;
-        Ok(self.danmaku.lock().shared_state().lock().items.len())
+    pub(crate) fn apply_subtitle(&self, parsed: ParsedSubtitleData) -> usize {
+        let count = parsed.events.len();
+        self.subtitle.lock().apply_parsed(parsed);
+        count
+    }
+
+    pub(crate) fn prepare_danmaku(path: &str) -> Result<Vec<DanmakuItem>, EngineError> {
+        let items = dyl_danmaku::parse_danmaku_file(path).map_err(EngineError::from)?;
+        tracing::info!(
+            "DanmakuEngine: prepared {} items from {}",
+            items.len(),
+            path
+        );
+        Ok(items)
+    }
+
+    pub(crate) fn prepare_danmaku_layout(&self, items: Vec<DanmakuItem>) -> PreparedDanmaku {
+        self.danmaku.lock().prepare_items(items)
+    }
+
+    pub(crate) fn apply_danmaku(&self, prepared: PreparedDanmaku) -> usize {
+        let count = prepared.len();
+        self.danmaku.lock().apply_prepared(prepared);
+        count
     }
 }
 
@@ -155,13 +158,11 @@ mod tests {
         std::fs::write(&bad, "this is not a subtitle file\n").expect("write bad srt");
 
         let engines = OverlayEngines::new();
-        let loaded = engines
-            .load_subtitle(good.to_str().unwrap())
-            .expect("valid srt loads");
-        assert_eq!(loaded, 1);
+        let parsed =
+            OverlayEngines::prepare_subtitle(good.to_str().unwrap()).expect("valid srt parses");
+        assert_eq!(engines.apply_subtitle(parsed), 1);
 
-        let error = engines
-            .load_subtitle(bad.to_str().unwrap())
+        let error = OverlayEngines::prepare_subtitle(bad.to_str().unwrap())
             .expect_err("unparseable subtitle must fail");
         assert_eq!(
             error.code,
@@ -169,7 +170,7 @@ mod tests {
             "空字幕应是 invalid_argument，实际 {error:?}"
         );
         assert!(
-            format!("{error:?}").contains("0 events"),
+            format!("{error:?}").contains("no timing line"),
             "错误消息应能定位原因：{error:?}"
         );
 
@@ -181,5 +182,41 @@ mod tests {
 
         drop(state);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_or_bad_danmaku_is_rejected_and_keeps_previous_items() {
+        let dir = temp_dir("bad_danmaku");
+        let good = dir.join("good.xml");
+        let empty = dir.join("empty.xml");
+        let malformed = dir.join("malformed.xml");
+        std::fs::write(
+            &good,
+            r#"<i><d p="1.0,1,25,16777215,0,0,u,0">keep me</d></i>"#,
+        )
+        .expect("write good xml");
+        std::fs::write(&empty, "<i></i>").expect("write empty xml");
+        std::fs::write(&malformed, r#"<i><d p="1,1,25">broken</d>"#).expect("write malformed xml");
+
+        let engines = OverlayEngines::new();
+        let items = OverlayEngines::prepare_danmaku(good.to_str().unwrap()).expect("valid xml");
+        let prepared = engines.prepare_danmaku_layout(items);
+        assert_eq!(engines.apply_danmaku(prepared), 1);
+
+        for path in [&empty, &malformed] {
+            let error = OverlayEngines::prepare_danmaku(path.to_str().unwrap())
+                .expect_err("bad danmaku must fail before apply");
+            assert_eq!(
+                error.code,
+                dyl_core::contract::ErrorCode::InvalidArgument,
+                "坏弹幕应是 invalid_argument，实际 {error:?}"
+            );
+        }
+
+        let engine = engines.danmaku.lock();
+        let state = engine.shared_state();
+        let state = state.lock();
+        assert_eq!(state.items.len(), 1, "失败加载不能破坏已加载的弹幕");
+        assert_eq!(state.items[0].text, "keep me");
     }
 }

@@ -17,7 +17,7 @@ use dyl_core::contract::{
 };
 use dyl_ffmpeg::{SourceOptions, TrackSelection};
 use dyl_pipeline::pipeline::SeekRequest;
-use dyl_pipeline::{Pipeline, PipelineEvent, PipelineEventMsg};
+use dyl_pipeline::{PipelineEvent, PipelineEventMsg, PipelineHandle};
 use dyl_render::UpscaleConfig;
 
 use crate::engine::{ControlDiag, ControlMsg, EngineShared, OverlayOutcome};
@@ -25,7 +25,7 @@ use crate::error::EngineError;
 use crate::events::EventBus;
 use crate::load::{spawn as spawn_load, LoadJob, LoadOutcome, LoadPurpose};
 use crate::output::render_upscaler;
-use crate::overlays::OverlayKind;
+use crate::overlays::{OverlayKind, PreparedOverlay};
 use crate::state;
 
 const TICK: Duration = Duration::from_millis(100);
@@ -38,6 +38,13 @@ struct PendingLoad {
 struct PendingRestart {
     request_id: u64,
     op: CommandOp,
+}
+
+#[derive(Clone, Copy)]
+struct PendingOverlay {
+    request_id: u64,
+    op: CommandOp,
+    generation: u64,
 }
 
 #[derive(Clone)]
@@ -94,7 +101,7 @@ pub(crate) struct ControlState {
     sync_config: SyncConfig,
     last_error: Option<SnapshotError>,
 
-    pipeline: Option<Arc<Pipeline>>,
+    pipeline: Option<PipelineHandle>,
     session: u64,
     next_session: u64,
     load_generation: u64,
@@ -102,6 +109,10 @@ pub(crate) struct ControlState {
 
     pending_load: Option<PendingLoad>,
     pending_restart: Option<PendingRestart>,
+    pending_subtitle_overlay: Option<PendingOverlay>,
+    pending_danmaku_overlay: Option<PendingOverlay>,
+    subtitle_generation: u64,
+    danmaku_generation: u64,
     pending_seek: Option<PendingSeek>,
     pending_switch: Option<PendingSwitch>,
     superseded_seeks: Vec<PendingSeek>,
@@ -150,6 +161,10 @@ impl ControlState {
             seek_tag_seq: 0,
             pending_load: None,
             pending_restart: None,
+            pending_subtitle_overlay: None,
+            pending_danmaku_overlay: None,
+            subtitle_generation: 0,
+            danmaku_generation: 0,
             pending_seek: None,
             pending_switch: None,
             superseded_seeks: Vec::new(),
@@ -330,6 +345,8 @@ impl ControlState {
         self.cancel_pending_load(CommandStatus::Superseded);
         self.cancel_pending_restart(CommandStatus::Cancelled);
         self.cancel_pending_seek(CommandStatus::Cancelled);
+        self.supersede_overlay_load(OverlayKind::Subtitle, CommandStatus::Superseded);
+        self.supersede_overlay_load(OverlayKind::Danmaku, CommandStatus::Superseded);
         self.retire_current_pipeline();
 
         self.load_generation += 1;
@@ -420,6 +437,8 @@ impl ControlState {
         self.cancel_pending_load(CommandStatus::Cancelled);
         self.cancel_pending_restart(CommandStatus::Cancelled);
         self.cancel_pending_seek(CommandStatus::Cancelled);
+        self.supersede_overlay_load(OverlayKind::Subtitle, CommandStatus::Cancelled);
+        self.supersede_overlay_load(OverlayKind::Danmaku, CommandStatus::Cancelled);
         self.load_generation += 1;
         self.retire_current_pipeline();
 
@@ -453,7 +472,7 @@ impl ControlState {
 
         match self.state {
             PlayerState::Ready | PlayerState::Playing | PlayerState::Paused => {
-                let Some(pipeline) = self.pipeline.clone() else {
+                let Some(pipeline) = self.pipeline.as_ref().map(PipelineHandle::clone_arc) else {
                     let error = EngineError::invalid_state("no pipeline for seek");
                     self.complete_error(request_id, op, &error);
                     return;
@@ -520,19 +539,50 @@ impl ControlState {
         path: String,
         kind: OverlayKind,
     ) {
+        let generation = self.supersede_overlay_load(kind, CommandStatus::Superseded);
+        let pending = PendingOverlay {
+            request_id,
+            op,
+            generation,
+        };
+        match kind {
+            OverlayKind::Subtitle => self.pending_subtitle_overlay = Some(pending),
+            OverlayKind::Danmaku => self.pending_danmaku_overlay = Some(pending),
+        }
+
         let shared = self.shared.clone();
         let trace_id = shared.trace_id;
+        let trace = crate::engine::worker_span(trace_id);
         let spawned = std::thread::Builder::new()
             .name(format!("dyl-overlay-load-{trace_id}"))
             .spawn(move || {
+                let _trace = trace.enter();
                 let result = match kind {
-                    OverlayKind::Subtitle => shared.overlays.load_subtitle(&path),
-                    OverlayKind::Danmaku => shared.overlays.load_danmaku(&path),
+                    OverlayKind::Subtitle => {
+                        match crate::overlays::OverlayEngines::prepare_subtitle(&path) {
+                            Ok(parsed) => {
+                                let count = parsed.events.len();
+                                Ok((count, PreparedOverlay::Subtitle(parsed)))
+                            }
+                            Err(error) => Err(error),
+                        }
+                    }
+                    OverlayKind::Danmaku => {
+                        match crate::overlays::OverlayEngines::prepare_danmaku(&path) {
+                            Ok(items) => {
+                                let prepared = shared.overlays.prepare_danmaku_layout(items);
+                                let count = prepared.len();
+                                Ok((count, PreparedOverlay::Danmaku(prepared)))
+                            }
+                            Err(error) => Err(error),
+                        }
+                    }
                 };
                 let _ = shared
                     .control_tx
                     .send(ControlMsg::OverlayDone(OverlayOutcome {
                         request_id,
+                        generation,
                         op,
                         path,
                         kind,
@@ -540,6 +590,7 @@ impl ControlState {
                     }));
             });
         if let Err(e) = spawned {
+            self.clear_pending_overlay(kind, request_id);
             let error = EngineError::new(ErrorCode::Internal, format!("spawn overlay loader: {e}"));
             self.complete_error(request_id, op, &error);
         }
@@ -698,10 +749,12 @@ impl ControlState {
         }
         let shared = self.shared.clone();
         let trace_id = shared.trace_id;
+        let trace = crate::engine::worker_span(trace_id);
         #[allow(clippy::result_large_err)]
         let result = std::thread::Builder::new()
             .name(format!("dyl-screenshot-{trace_id}"))
             .spawn(move || {
+                let _trace = trace.enter();
                 let result = shared
                     .output
                     .capture_screenshot(with_subtitle, with_danmaku)
@@ -816,12 +869,20 @@ impl ControlState {
 
     fn handle_load_done(&mut self, outcome: LoadOutcome) {
         match outcome {
-            LoadOutcome::Ready(ready) => {
+            LoadOutcome::Ready(mut ready) => {
                 if ready.generation != self.load_generation || !self.pending_matches(&ready) {
-                    self.shared.retire_pipeline(ready.pipeline);
                     return;
                 }
-                self.adopt_pipeline(&ready);
+                if let Err(error) = self.adopt_prepared(&mut ready) {
+                    self.handle_load_failure(
+                        ready.generation,
+                        ready.request_id,
+                        ready.op,
+                        ready.purpose,
+                        error,
+                    );
+                    return;
+                }
                 match ready.purpose {
                     LoadPurpose::LoadFile => {
                         self.pending_load = None;
@@ -924,50 +985,59 @@ impl ControlState {
                 op,
                 purpose,
                 error,
-            } => {
-                if generation != self.load_generation {
+            } => self.handle_load_failure(generation, request_id, op, purpose, error),
+        }
+    }
+
+    fn handle_load_failure(
+        &mut self,
+        generation: u64,
+        request_id: u64,
+        op: CommandOp,
+        purpose: LoadPurpose,
+        error: EngineError,
+    ) {
+        if generation != self.load_generation {
+            return;
+        }
+        match purpose {
+            LoadPurpose::LoadFile => {
+                if !self
+                    .pending_load
+                    .as_ref()
+                    .is_some_and(|pending| pending.request_id == request_id)
+                {
                     return;
                 }
-                match purpose {
-                    LoadPurpose::LoadFile => {
-                        if !self
-                            .pending_load
-                            .as_ref()
-                            .is_some_and(|pending| pending.request_id == request_id)
-                        {
-                            return;
-                        }
-                        self.pending_load = None;
-                        self.source = None;
-                        self.media = None;
-                        self.duration_ms = 0;
-                        self.position_ms = 0;
-                        self.record_error(&error);
-                        self.set_state(PlayerState::Error, StateChangeReason::Error);
-                        self.publish();
-                        self.complete_error(request_id, op, &error);
-                    }
-                    LoadPurpose::RestartPlay
-                    | LoadPurpose::RestartSeek
-                    | LoadPurpose::SwitchTrack
-                    | LoadPurpose::SwitchDecode => {
-                        if !self
-                            .pending_restart
-                            .as_ref()
-                            .is_some_and(|pending| pending.request_id == request_id)
-                        {
-                            return;
-                        }
-                        self.pending_restart = None;
-                        self.pending_seek = None;
-                        // 新管线没起来，位置钉再无兑现可能；旧管线已退役，只能落 error
-                        self.pending_switch = None;
-                        self.record_error(&error);
-                        self.set_state(PlayerState::Error, StateChangeReason::Error);
-                        self.publish();
-                        self.complete_error(request_id, op, &error);
-                    }
+                self.pending_load = None;
+                self.source = None;
+                self.media = None;
+                self.duration_ms = 0;
+                self.position_ms = 0;
+                self.record_error(&error);
+                self.set_state(PlayerState::Error, StateChangeReason::Error);
+                self.publish();
+                self.complete_error(request_id, op, &error);
+            }
+            LoadPurpose::RestartPlay
+            | LoadPurpose::RestartSeek
+            | LoadPurpose::SwitchTrack
+            | LoadPurpose::SwitchDecode => {
+                if !self
+                    .pending_restart
+                    .as_ref()
+                    .is_some_and(|pending| pending.request_id == request_id)
+                {
+                    return;
                 }
+                self.pending_restart = None;
+                self.pending_seek = None;
+                // 新管线没起来，位置钉再无兑现可能；旧管线已退役，只能落 error
+                self.pending_switch = None;
+                self.record_error(&error);
+                self.set_state(PlayerState::Error, StateChangeReason::Error);
+                self.publish();
+                self.complete_error(request_id, op, &error);
             }
         }
     }
@@ -1031,9 +1101,46 @@ impl ControlState {
         }
     }
 
-    fn adopt_pipeline(&mut self, ready: &crate::load::LoadReady) {
+    fn adopt_prepared(&mut self, ready: &mut crate::load::LoadReady) -> Result<(), EngineError> {
+        match ready.purpose {
+            LoadPurpose::LoadFile => self.shared.overlays.reset_for_new_media(),
+            // 同一文件重开：外挂字幕保留，内嵌字幕事件由新管线重新喂入
+            LoadPurpose::RestartPlay
+            | LoadPurpose::RestartSeek
+            | LoadPurpose::SwitchTrack
+            | LoadPurpose::SwitchDecode => self.shared.overlays.reset_embedded_subtitle(),
+        }
+        if let Some(font_data) = ready.system_font.take() {
+            let first_font = !self
+                .shared
+                .font_loaded
+                .swap(true, std::sync::atomic::Ordering::AcqRel);
+            if first_font {
+                self.shared
+                    .overlays
+                    .install_danmaku_font(font_data.as_slice());
+            }
+            *self.shared.font_data.lock() = Some(font_data);
+        }
+        self.shared
+            .output
+            .set_overlays(self.shared.overlays.overlays());
+        let prepared = ready
+            .prepared
+            .take()
+            .ok_or_else(|| EngineError::invalid_state("load result has no prepared pipeline"))?;
+        let previous_gpu_flag = self.shared.gpu_texture_disabled.lock().clone();
+        *self.shared.gpu_texture_disabled.lock() = Some(prepared.gpu_texture_disabled_flag());
+        let pipeline = match prepared.start(self.shared.output.clone()) {
+            Ok(pipeline) => pipeline,
+            Err(error) => {
+                *self.shared.gpu_texture_disabled.lock() = previous_gpu_flag;
+                return Err(error.into());
+            }
+        };
+
         self.session = ready.session;
-        self.pipeline = Some(ready.pipeline.clone());
+        self.pipeline = Some(pipeline);
         self.source = Some(ready.source.clone());
         self.media = Some(ready.media.clone());
         self.duration_ms = ready.duration_ms;
@@ -1045,11 +1152,24 @@ impl ControlState {
             pipeline.set_audio_delay(self.audio_delay_ms);
             pipeline.set_sync_config(&self.sync_config);
         }
+        Ok(())
     }
 
     fn handle_overlay_done(&mut self, outcome: OverlayOutcome) {
+        if !self.overlay_pending_matches(outcome.kind, outcome.request_id, outcome.generation) {
+            return;
+        }
+        self.clear_pending_overlay(outcome.kind, outcome.request_id);
         match outcome.result {
-            Ok(count) => {
+            Ok((_count, payload)) => {
+                let count = match payload {
+                    PreparedOverlay::Subtitle(parsed) => {
+                        self.shared.overlays.apply_subtitle(parsed)
+                    }
+                    PreparedOverlay::Danmaku(prepared) => {
+                        self.shared.overlays.apply_danmaku(prepared)
+                    }
+                };
                 // 加载即展示：用户点了"加载字幕"却看不到内容会更困惑。
                 // 只有可见性真的从 false 变 true 才算设置变化，避免多发 settings_changed
                 let mut visibility_changed = false;
@@ -1289,7 +1409,8 @@ impl ControlState {
             {
                 let live = self.live_position_ms();
                 if live >= ab.b_ms {
-                    let Some(pipeline) = self.pipeline.clone() else {
+                    let Some(pipeline) = self.pipeline.as_ref().map(PipelineHandle::clone_arc)
+                    else {
                         return;
                     };
                     let tag = self.next_seek_tag();
@@ -1338,13 +1459,61 @@ impl ControlState {
         self.pending_switch = None;
         self.ab_seek_tag = None;
         if let Some(pipeline) = self.pipeline.take() {
-            self.shared.retire_pipeline(pipeline);
+            self.shared.retire_pipeline(pipeline.into_arc());
         }
     }
 
     fn next_seek_tag(&mut self) -> u64 {
         self.seek_tag_seq += 1;
         self.seek_tag_seq
+    }
+
+    fn supersede_overlay_load(&mut self, kind: OverlayKind, status: CommandStatus) -> u64 {
+        let generation = match kind {
+            OverlayKind::Subtitle => {
+                self.subtitle_generation += 1;
+                self.subtitle_generation
+            }
+            OverlayKind::Danmaku => {
+                self.danmaku_generation += 1;
+                self.danmaku_generation
+            }
+        };
+        let pending = match kind {
+            OverlayKind::Subtitle => self.pending_subtitle_overlay.take(),
+            OverlayKind::Danmaku => self.pending_danmaku_overlay.take(),
+        };
+        if let Some(pending) = pending {
+            self.complete(pending.request_id, pending.op, status);
+        }
+        generation
+    }
+
+    fn clear_pending_overlay(&mut self, kind: OverlayKind, request_id: u64) {
+        let pending = match kind {
+            OverlayKind::Subtitle => self.pending_subtitle_overlay.as_mut(),
+            OverlayKind::Danmaku => self.pending_danmaku_overlay.as_mut(),
+        };
+        if pending.is_some_and(|pending| pending.request_id == request_id) {
+            match kind {
+                OverlayKind::Subtitle => self.pending_subtitle_overlay = None,
+                OverlayKind::Danmaku => self.pending_danmaku_overlay = None,
+            }
+        }
+    }
+
+    fn overlay_pending_matches(&self, kind: OverlayKind, request_id: u64, generation: u64) -> bool {
+        let pending = match kind {
+            OverlayKind::Subtitle => self.pending_subtitle_overlay,
+            OverlayKind::Danmaku => self.pending_danmaku_overlay,
+        };
+        let current_generation = match kind {
+            OverlayKind::Subtitle => self.subtitle_generation,
+            OverlayKind::Danmaku => self.danmaku_generation,
+        };
+        pending.is_some_and(|pending| {
+            pending.request_id == request_id && pending.generation == generation
+        }) && current_generation == generation
     }
 
     fn cancel_pending_load(&mut self, status: CommandStatus) {
@@ -1636,7 +1805,280 @@ pub(crate) fn spawn_control(
     event_tx: crossbeam_channel::Sender<dyl_core::contract::EventEnvelope>,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     let trace_id = shared.trace_id;
+    let trace = crate::engine::worker_span(trace_id);
     std::thread::Builder::new()
         .name(format!("dyl-engine-{trace_id}"))
-        .spawn(move || ControlState::new(shared, event_tx).run(cmd_rx, pipe_rx))
+        .spawn(move || {
+            let _trace = trace.enter();
+            ControlState::new(shared, event_tx).run(cmd_rx, pipe_rx)
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::overlays::OverlayEngines;
+    use dyl_danmaku::{DanmakuItem, DanmakuMode, PreparedDanmaku};
+    use dyl_subtitle::parser::{ParsedSubtitleData, SubtitleFormat};
+    use dyl_subtitle::{AssEvent, SubtitleEvent, TextEncoding};
+    use std::sync::atomic::AtomicBool;
+
+    fn control() -> (
+        ControlState,
+        Receiver<dyl_core::contract::EventEnvelope>,
+        Arc<EngineShared>,
+    ) {
+        let (control_tx, _control_rx) = crossbeam_channel::bounded(8);
+        let (pipe_tx, _pipe_rx) = crossbeam_channel::unbounded();
+        let (event_tx, event_rx) = crossbeam_channel::unbounded();
+        let shared = Arc::new(EngineShared::new(control_tx, pipe_tx));
+        let control = ControlState::new(shared.clone(), event_tx);
+        (control, event_rx, shared)
+    }
+
+    fn parsed_subtitle(text: &str) -> ParsedSubtitleData {
+        let event = SubtitleEvent {
+            start_time: 1.0,
+            end_time: 2.0,
+            text: text.into(),
+            style: "Default".into(),
+        };
+        ParsedSubtitleData {
+            events: vec![event.clone()],
+            ass_events: vec![AssEvent::plain(event)],
+            styles: std::collections::HashMap::new(),
+            play_res: (640.0, 360.0),
+            format: SubtitleFormat::Srt,
+            encoding: TextEncoding::Utf8,
+        }
+    }
+
+    fn prepared_danmaku(overlays: &OverlayEngines, text: &str) -> PreparedDanmaku {
+        overlays.prepare_danmaku_layout(vec![DanmakuItem {
+            time_ms: 1000,
+            mode: DanmakuMode::ScrollRight,
+            font_size: 25,
+            color: 0xFFFFFF,
+            text: text.into(),
+        }])
+    }
+
+    #[test]
+    fn stale_and_out_of_order_subtitle_results_do_not_commit() {
+        let (mut control, events, shared) = control();
+        control.state = PlayerState::Ready;
+        shared.overlays.apply_subtitle(parsed_subtitle("current"));
+        control.subtitle_loaded = true;
+        control.subtitle_source = Some("current.srt".into());
+        control.subtitle_generation = 2;
+        control.pending_subtitle_overlay = Some(PendingOverlay {
+            request_id: 2,
+            op: CommandOp::LoadSubtitle,
+            generation: 2,
+        });
+
+        control.handle_overlay_done(OverlayOutcome {
+            request_id: 1,
+            generation: 1,
+            op: CommandOp::LoadSubtitle,
+            path: "stale.srt".into(),
+            kind: OverlayKind::Subtitle,
+            result: Ok((1, PreparedOverlay::Subtitle(parsed_subtitle("stale")))),
+        });
+        assert_eq!(
+            shared.overlays.subtitle.lock().shared_state().lock().events[0].text,
+            "current"
+        );
+        assert_eq!(control.subtitle_source.as_deref(), Some("current.srt"));
+        assert_eq!(
+            control.pending_subtitle_overlay.unwrap().request_id,
+            2,
+            "旧结果不得清掉新请求"
+        );
+        assert!(
+            events.try_recv().is_err(),
+            "旧请求已 superseded，不得再发结局"
+        );
+
+        control.handle_overlay_done(OverlayOutcome {
+            request_id: 2,
+            generation: 2,
+            op: CommandOp::LoadSubtitle,
+            path: "latest.srt".into(),
+            kind: OverlayKind::Subtitle,
+            result: Ok((1, PreparedOverlay::Subtitle(parsed_subtitle("latest")))),
+        });
+        assert_eq!(
+            shared.overlays.subtitle.lock().shared_state().lock().events[0].text,
+            "latest"
+        );
+        assert_eq!(control.subtitle_source.as_deref(), Some("latest.srt"));
+        assert!(control.pending_subtitle_overlay.is_none());
+        assert!(matches!(
+            events.try_recv().map(|envelope| envelope.event),
+            Ok(Event::CommandCompleted(completed))
+                if completed.request_id == 2 && completed.status == CommandStatus::Ok
+        ));
+    }
+
+    #[test]
+    fn stale_danmaku_result_does_not_replace_the_latest_accepted_load() {
+        let (mut control, events, shared) = control();
+        control.state = PlayerState::Ready;
+        shared
+            .overlays
+            .apply_danmaku(prepared_danmaku(&shared.overlays, "current"));
+        control.danmaku_loaded = true;
+        control.danmaku_source = Some("current.xml".into());
+        control.danmaku_generation = 2;
+        control.pending_danmaku_overlay = Some(PendingOverlay {
+            request_id: 2,
+            op: CommandOp::LoadDanmaku,
+            generation: 2,
+        });
+
+        control.handle_overlay_done(OverlayOutcome {
+            request_id: 1,
+            generation: 1,
+            op: CommandOp::LoadDanmaku,
+            path: "stale.xml".into(),
+            kind: OverlayKind::Danmaku,
+            result: Ok((
+                1,
+                PreparedOverlay::Danmaku(prepared_danmaku(&shared.overlays, "stale")),
+            )),
+        });
+        assert_eq!(
+            shared.overlays.danmaku.lock().shared_state().lock().items[0].text,
+            "current"
+        );
+        assert_eq!(control.danmaku_source.as_deref(), Some("current.xml"));
+        assert!(events.try_recv().is_err());
+
+        control.handle_overlay_done(OverlayOutcome {
+            request_id: 2,
+            generation: 2,
+            op: CommandOp::LoadDanmaku,
+            path: "latest.xml".into(),
+            kind: OverlayKind::Danmaku,
+            result: Ok((
+                1,
+                PreparedOverlay::Danmaku(prepared_danmaku(&shared.overlays, "latest")),
+            )),
+        });
+        assert_eq!(
+            shared.overlays.danmaku.lock().shared_state().lock().items[0].text,
+            "latest"
+        );
+        assert_eq!(control.danmaku_source.as_deref(), Some("latest.xml"));
+        assert_eq!(control.danmaku_count, 1);
+    }
+
+    fn stale_prepared_pipeline() -> Option<crate::load::LoadReady> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tmp_verify/test_video.mp4");
+        if !path.is_file() {
+            return None;
+        }
+        let source = path.to_string_lossy().to_string();
+        let mut demuxer = dyl_ffmpeg::FfmpegDemuxer::new();
+        if demuxer
+            .open_with(
+                &source,
+                &TrackSelection::default(),
+                Arc::new(AtomicBool::new(false)),
+                &SourceOptions::default(),
+            )
+            .is_err()
+        {
+            return None;
+        }
+        let (pipe_tx, _pipe_rx) = crossbeam_channel::bounded(8);
+        let pipeline = dyl_pipeline::Pipeline::new_with_trace_id(pipe_tx, 1, 0);
+        pipeline.pause();
+        let prepared = pipeline
+            .prepare(
+                &source,
+                Box::new(demuxer),
+                1.0,
+                None,
+                None,
+                None,
+                None,
+                dyl_ffmpeg::hwaccel::Policy::SoftwareOnly,
+                None,
+            )
+            .expect("prepare sample pipeline");
+        Some(crate::load::LoadReady {
+            generation: 1,
+            request_id: 1,
+            op: CommandOp::LoadFile,
+            purpose: LoadPurpose::LoadFile,
+            source,
+            session: 1,
+            prepared: Some(prepared),
+            media: MediaInfo {
+                video: None,
+                audio: None,
+                tracks: vec![],
+            },
+            duration_ms: 1000,
+            system_font: None,
+            font_missing: false,
+            chapters: vec![],
+        })
+    }
+
+    #[test]
+    fn stale_load_result_is_dropped_before_any_shared_commit() {
+        let Some(ready) = stale_prepared_pipeline() else {
+            return;
+        };
+        let (mut control, events, shared) = control();
+        shared.overlays.apply_subtitle(parsed_subtitle("current"));
+        let current_flag = Arc::new(AtomicBool::new(false));
+        *shared.gpu_texture_disabled.lock() = Some(current_flag.clone());
+        control.load_generation = 2;
+        control.pending_load = Some(PendingLoad {
+            request_id: 2,
+            op: CommandOp::LoadFile,
+        });
+
+        control.handle_load_done(LoadOutcome::Ready(Box::new(ready)));
+
+        assert_eq!(
+            shared.overlays.subtitle.lock().shared_state().lock().events[0].text,
+            "current"
+        );
+        assert!(Arc::ptr_eq(
+            shared.gpu_texture_disabled.lock().as_ref().unwrap(),
+            &current_flag
+        ));
+        assert_eq!(
+            control.pending_load.unwrap().request_id,
+            2,
+            "旧 load 结果不得清掉新请求"
+        );
+        assert!(events.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_new_overlay_request_supersedes_the_previous_worker() {
+        let (mut control, events, _shared) = control();
+        control.pending_subtitle_overlay = Some(PendingOverlay {
+            request_id: 7,
+            op: CommandOp::LoadSubtitle,
+            generation: 1,
+        });
+        control.subtitle_generation = 1;
+        let generation =
+            control.supersede_overlay_load(OverlayKind::Subtitle, CommandStatus::Superseded);
+        assert_eq!(generation, 2);
+        assert!(control.pending_subtitle_overlay.is_none());
+        assert!(matches!(
+            events.try_recv().map(|envelope| envelope.event),
+            Ok(Event::CommandCompleted(completed))
+                if completed.request_id == 7 && completed.status == CommandStatus::Superseded
+        ));
+    }
 }

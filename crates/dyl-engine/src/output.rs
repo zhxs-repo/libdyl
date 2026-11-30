@@ -224,8 +224,10 @@ pub(crate) fn create_output(
     handle: SurfaceHandle,
     overlays: &OverlayEngines,
     upscaler: Upscaler,
+    trace_id: u64,
 ) -> Result<ExternalRenderer, EngineError> {
     let mut renderer = ExternalRenderer::new();
+    renderer.set_trace_id(trace_id);
     renderer.init_with_surface(handle).map_err(|e| {
         EngineError::new(
             ErrorCode::Surface,

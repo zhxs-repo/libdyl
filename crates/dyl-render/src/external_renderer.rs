@@ -670,6 +670,8 @@ pub struct ExternalRenderer {
     /// v2 零拷贝路径：从 wgpu Dx12 后端提取的 GPU 设备句柄，
     /// 供 engine 传给 FFmpeg D3D12VA 创建共享设备上下文
     gpu_device: Option<GpuDeviceHandle>,
+    /// 诊断日志路由标识；0 表示不参与 MCP 会话隔离
+    trace_id: u64,
     initialized: bool,
 }
 
@@ -689,8 +691,13 @@ impl ExternalRenderer {
             overlay_clock: Arc::new(OverlayClock::new()),
             frame_ceiling: Arc::new(AtomicU32::new(0)),
             gpu_device: None,
+            trace_id: 0,
             initialized: false,
         }
+    }
+
+    pub fn set_trace_id(&mut self, trace_id: u64) {
+        self.trace_id = trace_id;
     }
 
     /// 使用指定的 SurfaceHandle 初始化渲染器
@@ -715,10 +722,13 @@ impl ExternalRenderer {
         let stats = Arc::clone(&self.stats);
         let overlay_clock = Arc::clone(&self.overlay_clock);
         let frame_ceiling = Arc::clone(&self.frame_ceiling);
+        let trace_id = self.trace_id;
 
         let thread = std::thread::Builder::new()
-            .name("dyl-ext-render".into())
+            .name(format!("dyl-ext-render-{trace_id}"))
             .spawn(move || {
+                let trace = tracing::info_span!("dyl_worker", trace_id);
+                let _trace = trace.enter();
                 ext_render_loop(
                     frame_rx,
                     ctrl_rx,

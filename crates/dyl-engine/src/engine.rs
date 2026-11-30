@@ -29,12 +29,16 @@ use crate::output::{
     create_output, ensure_supported, surface_handle, HostFrameSink, HostOutputHandles,
     HostVideoOutput, SurfaceRuntime,
 };
-use crate::overlays::{OverlayEngines, OverlayHandles, OverlayKind};
+use crate::overlays::{OverlayEngines, OverlayHandles, OverlayKind, PreparedOverlay};
 
 /// Surface 事件发布后等待控制线程确认的预算
 const SURFACE_PUBLISH_TIMEOUT: Duration = Duration::from_secs(5);
 
 static NEXT_ENGINE_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn worker_span(trace_id: u64) -> tracing::Span {
+    tracing::info_span!("dyl_worker", trace_id)
+}
 
 pub(crate) enum ControlMsg {
     Command {
@@ -61,10 +65,11 @@ pub(crate) enum ControlMsg {
 
 pub(crate) struct OverlayOutcome {
     pub request_id: u64,
+    pub generation: u64,
     pub op: CommandOp,
     pub path: String,
     pub kind: OverlayKind,
-    pub result: Result<usize, EngineError>,
+    pub result: Result<(usize, PreparedOverlay), EngineError>,
 }
 
 pub(crate) struct EngineShared {
@@ -74,6 +79,7 @@ pub(crate) struct EngineShared {
     pub(crate) output: Arc<OutputSlot>,
     pub(crate) overlays: OverlayEngines,
     pub(crate) font_loaded: AtomicBool,
+    pub(crate) font_data: Mutex<Option<Arc<Vec<u8>>>>,
     /// host 模式下 engine 与 shell 共享的叠加层时钟与统计
     host_clock: Arc<OverlayClock>,
     host_stats: Arc<OutputStats>,
@@ -92,19 +98,19 @@ pub(crate) struct EngineShared {
     /// detach 失败时原生句柄仍归内核所有，留到销毁阶段再释放
     retired_outputs: Mutex<Vec<Box<dyn VideoOutput>>>,
     /// v2 零拷贝路径：从 ExternalRenderer 的 wgpu Dx12 后端提取的 GPU 设备句柄。
-    /// `attach_surface()` 时写入，`load.rs build()` 时读取传给 `Pipeline::start()`。
+    /// `attach_surface()` 时写入，`load.rs build()` 时读取传给 `Pipeline::prepare()`。
     pub(crate) gpu_device: Mutex<Option<GpuDeviceHandle>>,
     /// 当前管线的 GPU 纹理导入失败标志。
     ///
-    /// `Pipeline::start()` 创建标志后由 `load.rs` 写入此处；`attach_surface()`
+    /// `PreparedPipeline` 创建标志，控制线程校验 job 后写入此处；`attach_surface()`
     /// reattach 时把它传给新 `ExternalRenderer`，使新渲染线程仍能通知解码线程
-    /// 回退。`detach_surface()` 清空此值。
+    /// 回退。标志属于当前 pipeline，detach 不清空。
     pub(crate) gpu_texture_disabled: Mutex<Option<Arc<AtomicBool>>>,
     shutting_down: AtomicBool,
 }
 
 impl EngineShared {
-    fn new(control_tx: Sender<ControlMsg>, pipe_tx: Sender<PipelineEventMsg>) -> Self {
+    pub(crate) fn new(control_tx: Sender<ControlMsg>, pipe_tx: Sender<PipelineEventMsg>) -> Self {
         let snapshot = Snapshot {
             schema: SCHEMA_VERSION,
             state: PlayerState::Idle,
@@ -151,6 +157,7 @@ impl EngineShared {
             output: OutputSlot::null(),
             overlays: OverlayEngines::new(),
             font_loaded: AtomicBool::new(false),
+            font_data: Mutex::new(None),
             host_clock: Arc::new(OverlayClock::new()),
             host_stats: Arc::new(OutputStats::new()),
             snapshot: RwLock::new(Arc::new(snapshot)),
@@ -197,9 +204,13 @@ impl EngineShared {
     pub(crate) fn retire_pipeline(&self, pipeline: Arc<Pipeline>) {
         let worker = pipeline.clone();
         let trace_id = self.trace_id;
+        let trace = worker_span(trace_id);
         let spawned = std::thread::Builder::new()
             .name(format!("dyl-retire-{trace_id}"))
-            .spawn(move || worker.stop());
+            .spawn(move || {
+                let _trace = trace.enter();
+                worker.stop()
+            });
         match spawned {
             Ok(handle) => {
                 let mut retired = self.retired.lock();
@@ -377,7 +388,12 @@ impl Engine {
         let scale_factor = desc.scale_factor();
 
         let _guard = self.shared.surface_lock.lock();
-        let mut renderer = create_output(handle, &self.shared.overlays, self.shared.upscaler())?;
+        let mut renderer = create_output(
+            handle,
+            &self.shared.overlays,
+            self.shared.upscaler(),
+            self.shared.trace_id,
+        )?;
         let gpu_device = renderer.gpu_device_handle();
 
         // reattach：在 replace 之前注入标志，消除竞态窗口——
@@ -423,7 +439,6 @@ impl Engine {
                     runtime.kind
                 };
                 *self.shared.gpu_device.lock() = None;
-                *self.shared.gpu_texture_disabled.lock() = None;
                 if let Some(kind) = kind {
                     self.notify_control(Some(Event::SurfaceDetached(SurfaceDetached { kind })));
                 }
