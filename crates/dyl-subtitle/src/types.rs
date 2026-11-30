@@ -114,42 +114,57 @@ impl Default for SubtitleConfig {
 
 /// ASS 时间格式解析: H:MM:SS.cc → 秒
 pub fn parse_ass_time(s: &str) -> Option<f64> {
-    let parts: Vec<&str> = s.split(':').collect();
-    if parts.len() != 3 {
-        return None;
-    }
-    let hours: f64 = parts[0].parse().ok()?;
-    let minutes: f64 = parts[1].parse().ok()?;
-    // SS.cc
-    let sec_parts: Vec<&str> = parts[2].split('.').collect();
-    let seconds: f64 = if sec_parts.len() == 2 {
-        let sec: f64 = sec_parts[0].parse().ok()?;
-        let centisec: f64 = sec_parts[1].parse().ok()?;
-        sec + centisec / 100.0
-    } else {
-        parts[2].parse().ok()?
-    };
-    Some(hours * 3600.0 + minutes * 60.0 + seconds)
+    parse_colon_time(s, '.', 2)
 }
 
 /// SRT 时间格式解析: HH:MM:SS,mmm → 秒
 pub fn parse_srt_time(s: &str) -> Option<f64> {
-    let parts: Vec<&str> = s.split(':').collect();
-    if parts.len() != 3 {
+    parse_colon_time(s, ',', 3)
+}
+
+fn parse_colon_time(s: &str, separator: char, max_fraction_digits: usize) -> Option<f64> {
+    let parts: Vec<&str> = s.splitn(4, ':').collect();
+    if parts.len() != 3 || parts.iter().any(|part| part.is_empty()) {
         return None;
     }
-    let hours: f64 = parts[0].parse().ok()?;
-    let minutes: f64 = parts[1].parse().ok()?;
-    // SS,mmm
-    let sec_parts: Vec<&str> = parts[2].split(',').collect();
-    let seconds: f64 = if sec_parts.len() == 2 {
-        let sec: f64 = sec_parts[0].parse().ok()?;
-        let millisec: f64 = sec_parts[1].parse().ok()?;
-        sec + millisec / 1000.0
-    } else {
-        parts[2].parse().ok()?
+    if !parts[..2]
+        .iter()
+        .all(|part| part.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    let hours: u32 = parts[0].parse().ok()?;
+    let minutes: u32 = parts[1].parse().ok()?;
+    if minutes >= 60 {
+        return None;
+    }
+
+    let (seconds, fraction) = match parts[2].split_once(separator) {
+        Some((whole, frac)) => (whole, Some(frac)),
+        None => (parts[2], None),
     };
-    Some(hours * 3600.0 + minutes * 60.0 + seconds)
+    if seconds.is_empty() || !seconds.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let seconds: u32 = seconds.parse().ok()?;
+    if seconds >= 60 {
+        return None;
+    }
+    let fraction = match fraction {
+        Some(frac) => {
+            if frac.is_empty()
+                || frac.len() > max_fraction_digits
+                || !frac.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            let value: u32 = frac.parse().ok()?;
+            value as f64 / 10f64.powi(frac.len() as i32)
+        }
+        None => 0.0,
+    };
+    let total = hours as f64 * 3600.0 + minutes as f64 * 60.0 + seconds as f64 + fraction;
+    total.is_finite().then_some(total)
 }
 
 /// 清除 ASS 格式标签（{\...} 和大括号内容）
@@ -211,6 +226,34 @@ mod tests {
     fn test_parse_srt_time() {
         assert_eq!(parse_srt_time("00:00:01,000"), Some(1.0));
         assert_eq!(parse_srt_time("01:30:00,500"), Some(5400.5));
+    }
+
+    #[test]
+    fn subtitle_times_reject_non_finite_and_out_of_range_fields() {
+        for value in [
+            "0:60:00.00",
+            "0:00:60.00",
+            "-1:00:00.00",
+            "0:00:01.0x",
+            "0:00:01.000",
+            "0:00:01,00",
+            "NaN:00:00.00",
+        ] {
+            assert_eq!(parse_ass_time(value), None, "ASS time: {value}");
+        }
+        for value in [
+            "00:60:00,000",
+            "00:00:60,000",
+            "-1:00:00,000",
+            "00:00:01.000",
+            "00:00:01,0000",
+            "00:00:01,x00",
+        ] {
+            assert_eq!(parse_srt_time(value), None, "SRT time: {value}");
+        }
+        let colons = ":".repeat(20_000);
+        assert_eq!(parse_ass_time(&colons), None);
+        assert_eq!(parse_srt_time(&colons), None);
     }
 
     #[test]

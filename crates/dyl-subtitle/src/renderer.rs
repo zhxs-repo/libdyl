@@ -243,6 +243,11 @@ struct GlyphRun {
     font_idx: u8,
 }
 
+/// 已在加载线程完成系统字体索引和内嵌字体注册的字体库。
+pub struct PreparedSubtitleFonts {
+    fonts: FontLibrary,
+}
+
 /// 字幕引擎 — 管理字幕数据、解析、渲染
 ///
 /// 实现 Overlay trait，可集成到 OverlayStack 中。
@@ -325,6 +330,29 @@ impl SubtitleEngine {
         self.texture_order.clear();
     }
 
+    /// 在 worker 线程构建完整字体库，控制线程只负责安装。
+    pub fn prepare_fonts(
+        fallback: Option<Vec<u8>>,
+        embedded: Vec<(String, Vec<u8>)>,
+    ) -> PreparedSubtitleFonts {
+        let mut fonts = FontLibrary::default();
+        if let Some(data) = fallback {
+            fonts.set_fallback(data);
+        }
+        fonts.prepare_system_fonts();
+        for (name, data) in embedded {
+            fonts.register_embedded_font(&name, data);
+        }
+        PreparedSubtitleFonts { fonts }
+    }
+
+    /// 安装已准备的字体库；不做文件 I/O 或字体目录扫描。
+    pub fn install_prepared_fonts(&mut self, prepared: PreparedSubtitleFonts) {
+        self.fonts = prepared.fonts;
+        self.texture_cache.clear();
+        self.texture_order.clear();
+    }
+
     /// 预热系统字体索引
     ///
     /// 扫一遍系统字体目录要几十到几百毫秒，必须由加载线程调，不能留到渲染线程
@@ -364,23 +392,24 @@ impl SubtitleEngine {
 
     /// 加载字幕文件（.ass/.ssa 保留样式表与特效标签；其余按纯文本事件）
     pub fn load_from_file(&self, path: &str) -> dyl_core::Result<()> {
-        let data = std::fs::read(path)
-            .map_err(|e| dyl_core::DylError::FileNotFound(format!("{}: {}", path, e)))?;
+        let parsed = crate::parser::parse_subtitle_file(path)?;
 
-        let ext = std::path::Path::new(path)
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("srt");
+        let format = parsed.format.label();
+        let encoding = parsed.encoding.label();
+        let count = parsed.events.len();
+        self.apply_parsed(parsed);
+        tracing::info!(
+            "SubtitleEngine: loaded {} events (format={}, encoding={}) from {}",
+            count,
+            format,
+            encoding,
+            path
+        );
+        Ok(())
+    }
 
-        // 先完整解析到局部变量：0 条事件或编码/格式不匹配时返回错误，
-        // 不破坏已经加载的旧字幕，也不把 `subtitle.loaded` 置真。
-        let parsed = crate::parser::parse_subtitle(&data, Some(ext)).map_err(|e| match e {
-            dyl_core::DylError::InvalidArgument(message) => {
-                dyl_core::DylError::InvalidArgument(format!("{path}: {message}"))
-            }
-            other => other,
-        })?;
-
+    /// 提交已在 worker 线程解析好的外挂字幕，不再做文件 I/O 或二次解析。
+    pub fn apply_parsed(&self, parsed: crate::parser::ParsedSubtitleData) {
         let mut state = self.state.lock();
         state.events = parsed.events;
         state.ass_events = parsed.ass_events;
@@ -389,14 +418,6 @@ impl SubtitleEngine {
         // 外挂字幕生效后，内嵌位图字幕不应再压在下面。
         state.bitmap_cues.clear();
         state.external_source = true;
-        tracing::info!(
-            "SubtitleEngine: loaded {} events (format={}, encoding={}) from {}",
-            state.events.len(),
-            parsed.format.label(),
-            parsed.encoding.label(),
-            path
-        );
-        Ok(())
     }
 
     /// 从字幕事件列表加载（纯文本，无特效）
@@ -2219,6 +2240,32 @@ mod tests {
             text: text.to_string(),
             style: "Default".to_string(),
         }
+    }
+
+    #[test]
+    fn load_from_file_rejects_bad_subtitle_without_replacing_events() {
+        let dir =
+            std::env::temp_dir().join(format!("dyl_subtitle_renderer_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let good = dir.join("good.srt");
+        let bad = dir.join("bad.srt");
+        std::fs::write(&good, "1\n00:00:01,000 --> 00:00:02,000\nkeep me\n")
+            .expect("write good srt");
+        std::fs::write(&bad, "not a subtitle\n").expect("write bad srt");
+
+        let engine = SubtitleEngine::new(SubtitleConfig::default());
+        engine
+            .load_from_file(good.to_str().expect("UTF-8 path"))
+            .expect("load good srt");
+        assert!(engine
+            .load_from_file(bad.to_str().expect("UTF-8 path"))
+            .is_err());
+        let state = engine.shared_state();
+        let state = state.lock();
+        assert_eq!(state.events.len(), 1);
+        assert_eq!(state.events[0].text, "keep me");
+        drop(state);
+        std::fs::remove_dir_all(dir).expect("remove temp dir");
     }
 
     /// 位图 cue 的时间轴：open cue 被下一个 display set 关闭，清屏后不再命中。

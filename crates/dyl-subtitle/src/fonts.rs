@@ -4,9 +4,8 @@
 //! 样式表里的 `Fontname`（"微软雅黑"、"Source Han Sans CN Medium"…）解析出来却
 //! 没人消费。这里补上名称查找：系统字体索引 + face 缓存 + 逐字覆盖兜底。
 //!
-//! 索引构建是**惰性**的：只有真的出现带 `Fontname` 的样式才会扫系统字体目录。
-//! engine 的加载线程会调 [`FontLibrary::prepare_system_fonts`] 预热，避免第一次
-//! 光栅化时在渲染线程上花几百毫秒建索引。
+//! 索引由加载线程按 job 构建并注册本次媒体的内嵌字体，避免渲染线程首次解析
+//! `Fontname` 时扫描系统字体目录，也不会缓存掉运行时新安装的字体。
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -184,6 +183,20 @@ pub(crate) fn pick_face<I: Clone>(faces: &[FaceDesc<'_, I>], want: &str) -> Opti
     None
 }
 
+/// 为当前 job 构建系统字体索引；之后只注册本次媒体的内嵌字体。
+fn system_font_database() -> fontdb::Database {
+    let mut db = fontdb::Database::new();
+    db.load_system_fonts();
+    // fontdb 在 Android 上不扫任何目录（它的 unix 分支排除了 android），显式补上
+    for dir in android_font_dirs() {
+        if std::path::Path::new(dir).is_dir() {
+            db.load_fonts_dir(dir);
+        }
+    }
+    tracing::info!("subtitle font: 系统字体索引 {} 个 face", db.faces().count());
+    db
+}
+
 /// 系统字体索引 + `Fontname` → [`FontArc`] 缓存
 #[derive(Default)]
 pub(crate) struct FontLibrary {
@@ -285,19 +298,9 @@ impl FontLibrary {
 
     /// 构建系统字体索引（已构建则直接返回）
     pub fn prepare_system_fonts(&mut self) {
-        if self.db.is_some() {
-            return;
+        if self.db.is_none() {
+            self.db = Some(system_font_database());
         }
-        let mut db = fontdb::Database::new();
-        db.load_system_fonts();
-        // fontdb 在 Android 上不扫任何目录（它的 unix 分支排除了 android），显式补上
-        for dir in android_font_dirs() {
-            if std::path::Path::new(dir).is_dir() {
-                db.load_fonts_dir(dir);
-            }
-        }
-        tracing::info!("subtitle font: 系统字体索引 {} 个 face", db.faces().count());
-        self.db = Some(db);
     }
 
     /// `Fontname` → face

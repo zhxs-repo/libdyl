@@ -15,9 +15,9 @@ pub mod types;
 pub use ass::{Alignment, AssDocument, AssEvent, AssLine, AssStyle};
 pub use font::load_system_font;
 pub use parser::{
-    detect_format, parse_embedded_dialogue, parse_subtitle, AssParser, ParsedSubtitleData,
-    SrtParser, SubtitleFormat, SubtitleParser, VttParser,
+    detect_format, parse_embedded_dialogue, parse_subtitle, parse_subtitle_file, AssParser,
+    ParsedSubtitleData, SrtParser, SubtitleFormat, SubtitleParser, VttParser,
 };
-pub use renderer::{SubtitleEngine, SubtitleState};
+pub use renderer::{PreparedSubtitleFonts, SubtitleEngine, SubtitleState};
 pub use text::{DecodedText, TextEncoding};
 pub use types::{BitmapCue, SubtitleConfig, SubtitleEvent, SubtitleTrack};

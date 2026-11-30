@@ -7,6 +7,30 @@
 
 use std::collections::HashMap;
 
+pub(crate) const MAX_ASS_FONT_SIZE: f64 = 512.0;
+
+fn parse_finite_f32(value: &str) -> Result<f32, String> {
+    let parsed = value
+        .trim()
+        .parse::<f32>()
+        .map_err(|_| format!("invalid ASS number: {}", value.trim()))?;
+    if !parsed.is_finite() {
+        return Err(format!("ASS number must be finite: {}", value.trim()));
+    }
+    Ok(parsed)
+}
+
+fn parse_finite_f64(value: &str) -> Result<f64, String> {
+    let parsed = value
+        .trim()
+        .parse::<f64>()
+        .map_err(|_| format!("invalid ASS number: {}", value.trim()))?;
+    if !parsed.is_finite() {
+        return Err(format!("ASS number must be finite: {}", value.trim()));
+    }
+    Ok(parsed)
+}
+
 /// ASS 对齐编号（numpad 布局）：1=左下 … 9=右上
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Alignment(pub u8);
@@ -269,8 +293,28 @@ fn extract_paren_content(rest: &str) -> Option<&str> {
     Some(s)
 }
 
+const MAX_OVERRIDE_DEPTH: usize = 32;
+
 /// 解析单个覆盖块内容（不含花括号）
 pub fn parse_tag_block(inner: &str) -> AssTags {
+    parse_tag_block_impl(inner, false, 0).unwrap_or_default()
+}
+
+/// 严格解析单个覆盖块；已知标签的非法字号返回错误。
+pub fn parse_tag_block_checked(inner: &str) -> Result<AssTags, String> {
+    parse_tag_block_impl(inner, true, 0)
+}
+
+fn parse_tag_block_impl(inner: &str, strict: bool, depth: usize) -> Result<AssTags, String> {
+    if depth >= MAX_OVERRIDE_DEPTH {
+        return if strict {
+            Err(format!(
+                "ASS override nesting exceeds {MAX_OVERRIDE_DEPTH} levels"
+            ))
+        } else {
+            Ok(AssTags::default())
+        };
+    }
     let mut tags = AssTags::default();
     for chunk in split_tags(inner) {
         let chunk = chunk.trim();
@@ -279,8 +323,8 @@ pub fn parse_tag_block(inner: &str) -> AssTags {
         }
         // 标签名可带数字前缀（\1c \2c \3c \4c \k1..\k7）；纯数字开头无字母则不是标签
         //
-        // `\r` 和 `\fn` 例外：它们的参数是名字（样式名/字体名），名字本身就是字母串，
-        // 按"连续字母 = 标签名"贪婪切会得到一个不存在的标签名，覆盖会被静默丢掉。
+        // `\r`、`\fn` 与 `\fs` 例外：前两者的参数是名字，后者必须把
+        // `NaN`/`inf` 也完整交给数值校验，不能被贪婪切成一个未知标签。
         let name_end = if chunk
             .as_bytes()
             .first()
@@ -291,7 +335,10 @@ pub fn parse_tag_block(inner: &str) -> AssTags {
             .as_bytes()
             .first()
             .is_some_and(|b| *b == b'f' || *b == b'F')
-            && chunk.as_bytes().get(1) == Some(&b'n')
+            && chunk
+                .as_bytes()
+                .get(1)
+                .is_some_and(|b| *b == b'n' || *b == b's')
         {
             2
         } else if chunk.as_bytes().first().is_some_and(|b| b.is_ascii_digit()) {
@@ -325,7 +372,12 @@ pub fn parse_tag_block(inner: &str) -> AssTags {
             }
             "pos" => {
                 let a = split_args(args);
-                if a.len() >= 2 {
+                if strict {
+                    if a.len() < 2 {
+                        return Err("ASS \\pos requires two numbers".to_string());
+                    }
+                    tags.pos = Some((parse_finite_f32(a[0])?, parse_finite_f32(a[1])?));
+                } else if a.len() >= 2 {
                     if let (Ok(x), Ok(y)) = (a[0].parse::<f32>(), a[1].parse::<f32>()) {
                         tags.pos = Some((x, y));
                     }
@@ -333,7 +385,33 @@ pub fn parse_tag_block(inner: &str) -> AssTags {
             }
             "move" => {
                 let a = split_args(args);
-                if a.len() >= 4 {
+                if strict {
+                    if a.len() < 4 {
+                        return Err("ASS \\move requires four numbers".to_string());
+                    }
+                    let coords = [
+                        parse_finite_f32(a[0])?,
+                        parse_finite_f32(a[1])?,
+                        parse_finite_f32(a[2])?,
+                        parse_finite_f32(a[3])?,
+                    ];
+                    let t1 = a
+                        .get(4)
+                        .map(|s| parse_finite_f64(s))
+                        .transpose()?
+                        .unwrap_or(0.0);
+                    let t2 = a
+                        .get(5)
+                        .map(|s| parse_finite_f64(s))
+                        .transpose()?
+                        .unwrap_or(f64::NAN);
+                    tags.move_ = Some(AssMove {
+                        from: (coords[0], coords[1]),
+                        to: (coords[2], coords[3]),
+                        t1_ms: t1,
+                        t2_ms: t2,
+                    });
+                } else if a.len() >= 4 {
                     let nums: Option<Vec<f32>> =
                         a[..4].iter().map(|s| s.parse::<f32>().ok()).collect();
                     if let Some(n) = nums {
@@ -353,7 +431,15 @@ pub fn parse_tag_block(inner: &str) -> AssTags {
             }
             "fad" => {
                 let a = split_args(args);
-                if a.len() >= 2 {
+                if strict {
+                    if a.len() < 2 {
+                        return Err("ASS \\fad requires two numbers".to_string());
+                    }
+                    tags.fade = Some((
+                        parse_finite_f64(a[0])?.max(0.0),
+                        parse_finite_f64(a[1])?.max(0.0),
+                    ));
+                } else if a.len() >= 2 {
                     if let (Ok(t1), Ok(t2)) = (a[0].parse::<f64>(), a[1].parse::<f64>()) {
                         tags.fade = Some((t1.max(0.0), t2.max(0.0)));
                     }
@@ -370,22 +456,43 @@ pub fn parse_tag_block(inner: &str) -> AssTags {
                 }
             }
             "bord" | "xbord" | "ybord" => {
-                if let Ok(v) = args.trim().parse::<f32>() {
+                if strict {
+                    let value = parse_finite_f32(args)?;
+                    if value < 0.0 {
+                        return Err("ASS border must be non-negative".to_string());
+                    }
+                    tags.border = Some(value);
+                } else if let Ok(v) = args.trim().parse::<f32>() {
                     if v >= 0.0 {
                         tags.border = Some(v);
                     }
                 }
             }
             "shad" | "xshad" | "yshad" => {
-                if let Ok(v) = args.trim().parse::<f32>() {
+                if strict {
+                    let value = parse_finite_f32(args)?;
+                    if value < 0.0 {
+                        return Err("ASS shadow must be non-negative".to_string());
+                    }
+                    tags.shadow = Some(value);
+                } else if let Ok(v) = args.trim().parse::<f32>() {
                     if v >= 0.0 {
                         tags.shadow = Some(v);
                     }
                 }
             }
             "fs" => {
-                if let Ok(v) = args.trim().parse::<f32>() {
-                    if v > 0.0 {
+                if strict {
+                    let value = parse_finite_f64(args)?;
+                    if value <= 0.0 || value > MAX_ASS_FONT_SIZE {
+                        return Err(format!(
+                            "invalid ASS font size: {} (max {MAX_ASS_FONT_SIZE})",
+                            args.trim()
+                        ));
+                    }
+                    tags.font_size = Some(value as f32);
+                } else if let Ok(v) = args.trim().parse::<f32>() {
+                    if v.is_finite() && v > 0.0 {
                         tags.font_size = Some(v);
                     }
                 }
@@ -395,10 +502,21 @@ pub fn parse_tag_block(inner: &str) -> AssTags {
                 let numeric_part = &args[..tag_start];
                 let tag_part = &args[tag_start..];
 
-                let nums: Vec<f64> = numeric_part
-                    .split(',')
-                    .filter_map(|s| s.trim().parse::<f64>().ok())
-                    .collect();
+                let nums: Vec<f64> = if strict {
+                    if numeric_part.split(',').count() > 3 {
+                        return Err("ASS \\t has too many timing values".to_string());
+                    }
+                    numeric_part
+                        .split(',')
+                        .filter(|value| !value.trim().is_empty())
+                        .map(parse_finite_f64)
+                        .collect::<Result<_, _>>()?
+                } else {
+                    numeric_part
+                        .split(',')
+                        .filter_map(|s| s.trim().parse::<f64>().ok())
+                        .collect()
+                };
 
                 let (t1, t2, accel) = match nums.len() {
                     0 => (0.0, f64::NAN, 1.0),
@@ -406,8 +524,17 @@ pub fn parse_tag_block(inner: &str) -> AssTags {
                     2 => (nums[0], nums[1], 1.0),
                     _ => (nums[0], nums[1], nums[2] as f32),
                 };
+                if strict && (!accel.is_finite() || accel < 0.0) {
+                    return Err(
+                        "ASS animation acceleration must be finite and non-negative".to_string()
+                    );
+                }
 
-                let anim_tags = parse_tag_block(tag_part);
+                let anim_tags = if strict {
+                    parse_tag_block_impl(tag_part, true, depth + 1)?
+                } else {
+                    parse_tag_block_impl(tag_part, false, depth + 1).unwrap_or_default()
+                };
                 let anim = AssAnimation {
                     t1_ms: t1,
                     t2_ms: t2,
@@ -437,13 +564,22 @@ pub fn parse_tag_block(inner: &str) -> AssTags {
             }
         }
     }
-    tags
+    Ok(tags)
 }
 
 /// 把带覆盖块的原始文本切成 (标签, 文本) 段序列
 ///
 /// 块只对其后文本生效；相邻多个块按“后写赢”合并进同一段。
 pub fn split_override_segments(raw: &str) -> Vec<(AssTags, String)> {
+    split_override_segments_impl(raw, false).unwrap_or_default()
+}
+
+/// 严格切分覆盖块；非法字号或未闭合的覆盖块返回错误。
+pub fn split_override_segments_checked(raw: &str) -> Result<Vec<(AssTags, String)>, String> {
+    split_override_segments_impl(raw, true)
+}
+
+fn split_override_segments_impl(raw: &str, strict: bool) -> Result<Vec<(AssTags, String)>, String> {
     let mut segments = Vec::new();
     let mut pending = AssTags::default();
     let mut text = String::new();
@@ -459,14 +595,23 @@ pub fn split_override_segments(raw: &str) -> Vec<(AssTags, String)> {
                 let rest = &raw[idx + 1..];
                 match rest.find('}') {
                     Some(end) => {
-                        pending.apply_overlay(&parse_tag_block(&rest[..end]));
+                        let overlay = if strict {
+                            parse_tag_block_checked(&rest[..end])?
+                        } else {
+                            parse_tag_block(&rest[..end])
+                        };
+                        pending.apply_overlay(&overlay);
                         // 跳过块内容
                         let skip = idx + 1 + end + 1;
                         while chars.peek().is_some_and(|&(next_idx, _)| next_idx < skip) {
                             chars.next();
                         }
                     }
-                    None => text.push(ch),
+                    None if strict => return Err("unterminated ASS override block".to_string()),
+                    None => {
+                        text.push_str(&raw[idx..]);
+                        break;
+                    }
                 }
             }
             '}' => {
@@ -480,7 +625,7 @@ pub fn split_override_segments(raw: &str) -> Vec<(AssTags, String)> {
     if !text.is_empty() || segments.is_empty() {
         segments.push((pending, text));
     }
-    segments
+    Ok(segments)
 }
 
 /// `[V4+ Styles]` 样式行
@@ -974,6 +1119,15 @@ mod tests {
         let a = eval_fade(f, 19.5, 10.0, 20.0);
         assert!((a - 0.5).abs() < 0.01);
         assert_eq!(eval_fade(f, 20.0, 10.0, 20.0), 0.0);
+    }
+
+    #[test]
+    fn checked_override_parser_limits_nesting() {
+        let depth = MAX_OVERRIDE_DEPTH + 1;
+        let nested = format!("{}\\fs20{}", r"\t(".repeat(depth), ")".repeat(depth));
+        let error = parse_tag_block_checked(&nested).expect_err("nesting over limit");
+        assert!(error.contains("nesting"));
+        assert!(parse_tag_block(&nested).animations.is_empty());
     }
 
     /// 造一条带覆盖块的 dialogue：`base.text` 是去标签纯文本，`segments` 保留样式信息
