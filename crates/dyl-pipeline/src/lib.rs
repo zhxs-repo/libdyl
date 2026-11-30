@@ -10,5 +10,5 @@ pub mod subtitle;
 
 pub use avsync::{AVSync, AvsyncDiag, VideoSyncDecision};
 pub use event::{PipelineEvent, PipelineEventMsg};
-pub use pipeline::{Pipeline, PipelineDiag};
+pub use pipeline::{Pipeline, PipelineDiag, PipelineHandle, PreparedPipeline};
 pub use seek::Stamped;

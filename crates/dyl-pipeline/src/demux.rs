@@ -54,23 +54,30 @@ fn probe_keyframe(
     demuxer: &mut dyn Demuxer,
     pending: &mut VecDeque<Packet>,
     target: f64,
-) -> f64 {
+) -> Option<f64> {
     let Some(video_index) = demuxer.info().and_then(|info| info.video_stream_index) else {
-        return target;
+        return Some(target);
     };
 
     for _ in 0..KEYFRAME_PROBE_LIMIT {
-        if pipeline.shutdown.load(Ordering::Acquire) {
-            break;
+        if pipeline.shutdown.load(Ordering::Acquire) || pipeline.seek_request.lock().is_some() {
+            pending.clear();
+            return None;
         }
         match demuxer.read_packet() {
             Ok(Some(pkt)) => {
+                if pipeline.shutdown.load(Ordering::Acquire)
+                    || pipeline.seek_request.lock().is_some()
+                {
+                    pending.clear();
+                    return None;
+                }
                 let secs = pkt_secs(&pkt);
                 let is_keyframe = pkt.stream_index == video_index && pkt.is_key;
                 pending.push_back(pkt);
                 if is_keyframe {
                     if let Some(secs) = secs {
-                        return secs;
+                        return Some(secs);
                     }
                 }
             }
@@ -85,7 +92,7 @@ fn probe_keyframe(
     tracing::warn!(
         "demux: no video keyframe found after seeking to {target:.3}s, reporting the target"
     );
-    target
+    Some(target)
 }
 
 fn pkt_secs(pkt: &Packet) -> Option<f64> {
@@ -136,33 +143,41 @@ pub fn demux_loop(
             // keyframe 模式停在目标之前最近的关键帧，actual 是该关键帧 PTS；
             // exact 模式仍以请求目标为提交点，pre-roll 由呈现端裁剪
             let actual = if seek_result.is_ok() && !req.exact {
-                probe_keyframe(&pipeline, demuxer.as_mut(), &mut pending, req.target)
+                match probe_keyframe(&pipeline, demuxer.as_mut(), &mut pending, req.target) {
+                    Some(actual) => actual,
+                    None => continue,
+                }
             } else {
                 req.target
             };
             // 只有 exact 要丢 pre-roll；keyframe 必须从关键帧完整播放
             let drop_before = if req.exact { actual } else { 0.0 };
-            // 裁剪值与 position 必须先于 generation 发布：消费线程看到新 generation
-            // 就会收下新位置的 pre-roll 帧（`Stamped::is_stale` 只丢更旧的），紧接着
-            // 读裁剪值决定丢不丢。晚一步发布＝让它带着旧裁剪值漏进 avsync，而地板已
-            // 抬到落点，于是被判"落后太多"强制上屏（画面回跳 + re-sync 告警）
-            pipeline
-                .seek_target_us
-                .store((drop_before * 1_000_000.0) as u64, Ordering::Release);
-            // position 立即对齐到落点，避免残留旧帧把进度条往回拽
-            pipeline
-                .position_us
-                .store((actual * 1_000_000.0) as u64, Ordering::Release);
-            pipeline.avsync.reset(actual);
-            // seek 之后还要继续读到目标位置之后的数据，EOF 标记不能沿用；
-            // 与裁剪值/position 一样先于 generation 发布，保持同一条发布纪律
-            if seek_result.is_ok() {
-                pipeline.demux_complete.store(false, Ordering::Release);
-            }
-            // 最后递增 seek_generation：下游按 generation 丢弃 seek 之前入队的残留
-            // 数据，解码线程同时据此触发 decoder.flush()。这里的 Release 与消费端的
-            // Acquire 构成同步链 —— 看到新 generation 就必然看到上面已发布的值
-            let generation = pipeline.seek_generation.fetch_add(1, Ordering::Release) + 1;
+            // 状态发布与输出端最终提交互斥：输出要么先提交旧代帧/采样，要么看到
+            // 新 generation 后丢弃，不存在检查通过后 seek 才生效的竞态窗口。
+            let generation = {
+                let _commit = pipeline.seek_commit.lock();
+                // 裁剪值与 position 必须先于 generation 发布：消费线程看到新 generation
+                // 就会收下新位置的 pre-roll 帧（`Stamped::is_stale` 只丢更旧的），紧接着
+                // 读裁剪值决定丢不丢。晚一步发布＝让它带着旧裁剪值漏进 avsync，而地板已
+                // 抬到落点，于是被判"落后太多"强制上屏（画面回跳 + re-sync 告警）
+                pipeline
+                    .seek_target_us
+                    .store((drop_before * 1_000_000.0) as u64, Ordering::Release);
+                // position 立即对齐到落点，避免残留旧帧把进度条往回拽
+                pipeline
+                    .position_us
+                    .store((actual * 1_000_000.0) as u64, Ordering::Release);
+                pipeline.avsync.reset(actual);
+                // seek 之后还要继续读到目标位置之后的数据，EOF 标记不能沿用；
+                // 与裁剪值/position 一样先于 generation 发布，保持同一条发布纪律
+                if seek_result.is_ok() {
+                    pipeline.demux_complete.store(false, Ordering::Release);
+                }
+                // 最后递增 seek_generation：下游按 generation 丢弃 seek 之前入队的残留
+                // 数据，解码线程同时据此触发 decoder.flush()。这里的 Release 与消费端的
+                // Acquire 构成同步链 —— 看到新 generation 就必然看到上面已发布的值
+                pipeline.seek_generation.fetch_add(1, Ordering::Release) + 1
+            };
             // 每条被接受的 seek 命令都必须有唯一结局，引擎据此完成 command_completed；
             // tag 原样带回，便于引擎识别已被更新请求覆盖的旧结局
             match seek_result {
@@ -249,7 +264,7 @@ pub fn demux_loop(
             }
             Err(e) => {
                 tracing::error!("demux: read_packet error: {}", e);
-                break;
+                return Err(e);
             }
         }
     }
@@ -275,6 +290,7 @@ mod tests {
         entered: CSender<usize>,
         release: CReceiver<()>,
         calls: usize,
+        fail_at: Option<usize>,
     }
 
     impl Demuxer for ScriptedDemuxer {
@@ -290,6 +306,9 @@ mod tests {
         fn read_packet(&mut self) -> dyl_core::Result<Option<Packet>> {
             self.calls += 1;
             let call = self.calls;
+            if self.fail_at == Some(call) {
+                return Err(dyl_core::DylError::Demux("scripted read failure".into()));
+            }
             if call > 2 {
                 return Ok(None); // EOF
             }
@@ -547,6 +566,7 @@ mod tests {
             entered: entered_tx,
             release: release_rx,
             calls: 0,
+            fail_at: None,
         });
         let (video_pkt_tx, video_pkt_rx) = bounded::<Stamped<Packet>>(8);
         let (audio_pkt_tx, _audio_pkt_rx) = bounded::<Stamped<Packet>>(8);
@@ -604,6 +624,76 @@ mod tests {
             }
             other => panic!("期望 SeekApplied，got {other:?}"),
         }
+    }
+
+    struct InterruptingProbeDemuxer {
+        info: MediaInfo,
+        pipeline: Arc<Pipeline>,
+    }
+
+    impl Demuxer for InterruptingProbeDemuxer {
+        fn open(
+            &mut self,
+            _url: &str,
+            _selection: &TrackSelection,
+            _shutdown: Arc<std::sync::atomic::AtomicBool>,
+        ) -> dyl_core::Result<()> {
+            Ok(())
+        }
+
+        fn read_packet(&mut self) -> dyl_core::Result<Option<Packet>> {
+            *self.pipeline.seek_request.lock() = Some(crate::pipeline::SeekRequest {
+                target: 8.0,
+                from: 3.0,
+                tag: 22,
+                exact: true,
+            });
+            Ok(Some(pkt_with(1, 500, false)))
+        }
+
+        fn seek(&mut self, _target: f64) -> dyl_core::Result<()> {
+            Ok(())
+        }
+
+        fn info(&self) -> Option<&MediaInfo> {
+            Some(&self.info)
+        }
+
+        fn take_video_codec_context(&mut self) -> Option<ffmpeg_next::codec::Context> {
+            None
+        }
+
+        fn take_audio_codec_context(&mut self) -> Option<ffmpeg_next::codec::Context> {
+            None
+        }
+
+        fn take_subtitle_codec_context(&mut self) -> Option<ffmpeg_next::codec::Context> {
+            None
+        }
+
+        fn close(&mut self) {}
+    }
+
+    #[test]
+    fn keyframe_probe_interrupts_and_discards_packets_for_a_newer_seek() {
+        let (event_tx, _event_rx) = bounded::<PipelineEventMsg>(16);
+        let pipeline = Arc::new(Pipeline::new(event_tx, 7));
+        let mut demuxer = InterruptingProbeDemuxer {
+            info: video_info(),
+            pipeline: pipeline.clone(),
+        };
+        let mut pending = VecDeque::new();
+
+        assert_eq!(
+            probe_keyframe(&pipeline, &mut demuxer, &mut pending, 3.0),
+            None
+        );
+        assert!(pending.is_empty(), "被新 seek 覆盖的 probe 包必须丢弃");
+        assert_eq!(pipeline.seek_generation.load(Ordering::Acquire), 0);
+        let guard = pipeline.seek_request.lock();
+        let request = guard.as_ref().expect("new seek must remain queued");
+        assert_eq!(request.tag, 22);
+        assert_eq!(request.target, 8.0);
     }
 
     /// keyframe seek：落点必须报告关键帧 PTS，探测期间读到的包不能丢，
@@ -838,5 +928,28 @@ mod tests {
 
         pipeline.shutdown.store(true, Ordering::Release);
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn read_failure_is_returned_instead_of_masquerading_as_eof() {
+        let (event_tx, event_rx) = bounded::<PipelineEventMsg>(16);
+        let pipeline = Arc::new(Pipeline::new(event_tx, 7));
+        let (entered_tx, _entered_rx) = bounded::<usize>(1);
+        let (_release_tx, release_rx) = bounded::<()>(1);
+        let demuxer: Box<dyn Demuxer> = Box::new(ScriptedDemuxer {
+            info: video_info(),
+            entered: entered_tx,
+            release: release_rx,
+            calls: 0,
+            fail_at: Some(1),
+        });
+        let (video_pkt_tx, _video_pkt_rx) = bounded::<Stamped<Packet>>(2);
+        let (audio_pkt_tx, _audio_pkt_rx) = bounded::<Stamped<Packet>>(2);
+
+        let error = demux_loop(pipeline.clone(), demuxer, video_pkt_tx, audio_pkt_tx, None)
+            .expect_err("read_packet 失败必须向上传播");
+        assert!(matches!(error, dyl_core::DylError::Demux(_)));
+        assert!(!pipeline.demux_complete.load(Ordering::Acquire));
+        assert!(event_rx.try_recv().is_err(), "失败不得伪装成 Ended");
     }
 }

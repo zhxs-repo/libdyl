@@ -3,13 +3,13 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crossbeam_channel::{bounded, Sender};
+use crossbeam_channel::{bounded, Receiver, Sender};
 use dyl_audio::{
     create_default_output, create_passthrough_output, passthrough_supported, AudioOutput,
     NullAudioOutput,
 };
 use dyl_core::contract::ErrorCode;
-use dyl_core::{AudioInfo, AudioOutputMode, VideoInfo};
+use dyl_core::{AudioFormat, AudioInfo, AudioOutputMode, VideoInfo};
 use dyl_ffmpeg::{
     AudioData, AudioDecoder, Demuxer, FfmpegAudioDecoder, FfmpegVideoDecoder, VideoDecoder,
 };
@@ -60,6 +60,8 @@ pub(crate) fn input_stall_grace(url: &str) -> Duration {
 pub struct Pipeline {
     pub avsync: Arc<AVSync>,
     pub seek_request: Arc<Mutex<Option<SeekRequest>>>,
+    /// 串行化 seek 状态发布与最终帧/采样提交，消除“检查后、提交前”的竞态。
+    pub(crate) seek_commit: Arc<Mutex<()>>,
     pub seek_generation: Arc<AtomicU64>,
     pub position_us: Arc<AtomicU64>,
     /// 最近一次 seek 的目标（微秒）；`0` 表示不丢 pre-roll（keyframe seek）
@@ -75,6 +77,8 @@ pub struct Pipeline {
     /// 与 `shutdown` 分开：shutdown 是外部要求停，ended 是自己播完了。
     /// 播完之后所有工作线程都退出了，seek 请求没有消费者。
     pub ended: Arc<AtomicBool>,
+    /// 已有工作线程报告致命错误；渲染线程不得再竞争发布正常 EOF。
+    pub(crate) failure_reported: Arc<AtomicBool>,
     /// demux 读出的包总数 — 看门狗的"上游还在动"心跳
     ///
     /// 解码线程只看自己收不到数据，分不清是"这条流恰好没数据了"还是"上游
@@ -112,6 +116,295 @@ pub struct Pipeline {
     thread_handles: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
 }
 
+/// 已在 worker 线程完成 I/O、解码器和音频设备初始化，但尚未启动的管线。
+///
+/// 只有控制线程确认 generation/request_id 仍有效后才能调用 [`PreparedPipeline::start`]。
+pub struct PreparedPipeline {
+    pipeline: Pipeline,
+    url: String,
+    duration_secs: f64,
+    has_video: bool,
+    demuxer: Box<dyn Demuxer>,
+    video_decoder: Option<Box<dyn VideoDecoder>>,
+    audio_decoder: Option<Box<dyn AudioDecoder>>,
+    audio_output: Box<dyn AudioOutput>,
+    audio_mode: AudioOutputMode,
+    video_pkt_tx: Sender<Stamped<dyl_ffmpeg::Packet>>,
+    audio_pkt_tx: Sender<Stamped<dyl_ffmpeg::Packet>>,
+    video_pkt_rx: Receiver<Stamped<dyl_ffmpeg::Packet>>,
+    audio_pkt_rx: Receiver<Stamped<dyl_ffmpeg::Packet>>,
+    video_frame_tx: Sender<Stamped<Arc<dyl_ffmpeg::VideoFrame>>>,
+    video_frame_rx: Receiver<Stamped<Arc<dyl_ffmpeg::VideoFrame>>>,
+    audio_frame_tx: Sender<Stamped<AudioData>>,
+    audio_frame_rx: Receiver<Stamped<AudioData>>,
+    subtitle_pkt_tx: Option<Sender<Stamped<dyl_ffmpeg::Packet>>>,
+    subtitle_pkt_rx: Option<Receiver<Stamped<dyl_ffmpeg::Packet>>>,
+    subtitle_engine: Option<Arc<Mutex<SubtitleEngine>>>,
+    subtitle_codec: Option<dyl_ffmpeg::SubtitleCodecId>,
+    bitmap_decoder: Option<Box<dyn dyl_ffmpeg::BitmapSubtitleDecoder>>,
+    prepared_fonts: Option<dyl_subtitle::PreparedSubtitleFonts>,
+    subtitle_script: Option<Vec<u8>>,
+}
+
+/// 已启动管线的唯一所有者；drop 时 stop，工作线程只持有内部的 `Arc<Pipeline>`。
+pub struct PipelineHandle {
+    pipeline: Option<Arc<Pipeline>>,
+}
+
+impl PipelineHandle {
+    pub fn clone_arc(&self) -> Arc<Pipeline> {
+        self.pipeline
+            .as_ref()
+            .expect("pipeline handle is active")
+            .clone()
+    }
+
+    pub fn into_arc(mut self) -> Arc<Pipeline> {
+        self.pipeline.take().expect("pipeline handle is active")
+    }
+}
+
+impl std::ops::Deref for PipelineHandle {
+    type Target = Pipeline;
+
+    fn deref(&self) -> &Self::Target {
+        self.pipeline.as_ref().expect("pipeline handle is active")
+    }
+}
+
+impl Drop for PipelineHandle {
+    fn drop(&mut self) {
+        if let Some(pipeline) = self.pipeline.take() {
+            pipeline.stop();
+        }
+    }
+}
+
+struct PipelineStopGuard(Option<Arc<Pipeline>>);
+
+impl Drop for PipelineStopGuard {
+    fn drop(&mut self) {
+        if let Some(pipeline) = self.0.take() {
+            pipeline.stop();
+        }
+    }
+}
+
+fn init_pcm_output(
+    pipeline: &Pipeline,
+    mut output: Box<dyn AudioOutput>,
+    format: &AudioFormat,
+) -> Box<dyn AudioOutput> {
+    if let Err(e) = output.init(format) {
+        let message = format!("audio init failed ({e}); using NullAudioOutput");
+        tracing::warn!("{}", message);
+        pipeline.emit(PipelineEvent::Warning {
+            code: "audio_output".into(),
+            message,
+        });
+        Box::new(NullAudioOutput::new())
+    } else {
+        output
+    }
+}
+
+impl PreparedPipeline {
+    /// 当前 job 的 GPU 纹理回退标志，供控制线程在启动前发布给 surface reattach。
+    pub fn gpu_texture_disabled_flag(&self) -> Arc<AtomicBool> {
+        self.pipeline.gpu_texture_disabled.clone()
+    }
+
+    /// 提交当前 job：应用共享副作用并启动所有工作线程。
+    pub fn start(self, output: Arc<OutputSlot>) -> dyl_core::Result<PipelineHandle> {
+        let Self {
+            pipeline: owned,
+            url,
+            duration_secs,
+            has_video,
+            demuxer,
+            video_decoder,
+            audio_decoder,
+            mut audio_output,
+            audio_mode,
+            video_pkt_tx,
+            audio_pkt_tx,
+            video_pkt_rx,
+            audio_pkt_rx,
+            video_frame_tx,
+            video_frame_rx,
+            audio_frame_tx,
+            audio_frame_rx,
+            subtitle_pkt_tx,
+            subtitle_pkt_rx,
+            subtitle_engine,
+            subtitle_codec,
+            bitmap_decoder,
+            prepared_fonts,
+            subtitle_script,
+        } = self;
+
+        tracing::info!("PreparedPipeline::start: url={url}");
+        output.clear_last_cpu_frame();
+        if let Some(engine) = subtitle_engine.as_ref() {
+            let mut engine = engine.lock();
+            engine.clear_bitmap_cues();
+            if let Some(prepared_fonts) = prepared_fonts {
+                engine.install_prepared_fonts(prepared_fonts);
+            }
+        }
+
+        let pipeline = Arc::new(owned);
+        let mut stop_guard = PipelineStopGuard(Some(pipeline.clone()));
+        let trace_id = pipeline.trace_id;
+        output.set_gpu_texture_disabled_flag(pipeline.gpu_texture_disabled.clone());
+
+        let spawn_result = (|| -> dyl_core::Result<()> {
+            let p = pipeline.clone();
+            let reporter = pipeline.clone();
+            let trace = tracing::info_span!("dyl_worker", trace_id);
+            let handle = std::thread::Builder::new()
+                .name(format!("dyl-demux-{trace_id}"))
+                .spawn(move || {
+                    let _trace = trace.enter();
+                    Self::run_thread(|| {
+                        demux_loop(p, demuxer, video_pkt_tx, audio_pkt_tx, subtitle_pkt_tx)
+                    })
+                    .unwrap_or_else(|e| reporter.report_failure("demux thread", &e));
+                })
+                .map_err(|e| dyl_core::DylError::Internal(format!("spawn demux: {e}")))?;
+            pipeline.thread_handles.lock().push(handle);
+
+            if let Some(video_decoder) = video_decoder {
+                let p = pipeline.clone();
+                let reporter = pipeline.clone();
+                let trace = tracing::info_span!("dyl_worker", trace_id);
+                let handle = std::thread::Builder::new()
+                    .name(format!("dyl-vdecode-{trace_id}"))
+                    .spawn(move || {
+                        let _trace = trace.enter();
+                        Self::run_thread(|| {
+                            video_decode_loop(p, video_decoder, video_pkt_rx, video_frame_tx)
+                        })
+                        .unwrap_or_else(|e| reporter.report_failure("video decode thread", &e));
+                    })
+                    .map_err(|e| dyl_core::DylError::Internal(format!("spawn vdecode: {e}")))?;
+                pipeline.thread_handles.lock().push(handle);
+            }
+
+            if let Some(audio_decoder) = audio_decoder {
+                let p = pipeline.clone();
+                let reporter = pipeline.clone();
+                let trace = tracing::info_span!("dyl_worker", trace_id);
+                let handle = std::thread::Builder::new()
+                    .name(format!("dyl-adecode-{trace_id}"))
+                    .spawn(move || {
+                        let _trace = trace.enter();
+                        Self::run_thread(|| {
+                            audio_decode_loop(
+                                p,
+                                audio_decoder,
+                                audio_pkt_rx,
+                                audio_frame_tx,
+                                audio_mode,
+                            )
+                        })
+                        .unwrap_or_else(|e| reporter.report_failure("audio decode thread", &e));
+                    })
+                    .map_err(|e| dyl_core::DylError::Internal(format!("spawn adecode: {e}")))?;
+                pipeline.thread_handles.lock().push(handle);
+            }
+
+            {
+                let p = pipeline.clone();
+                let reporter = pipeline.clone();
+                let output = output.clone();
+                let trace = tracing::info_span!("dyl_worker", trace_id);
+                let handle = std::thread::Builder::new()
+                    .name(format!("dyl-render-{trace_id}"))
+                    .spawn(move || {
+                        let _trace = trace.enter();
+                        Self::run_thread(|| {
+                            render_loop(p, output, video_frame_rx, duration_secs, has_video)
+                        })
+                        .unwrap_or_else(|e| reporter.report_failure("render thread", &e));
+                    })
+                    .map_err(|e| dyl_core::DylError::Internal(format!("spawn render: {e}")))?;
+                pipeline.thread_handles.lock().push(handle);
+            }
+
+            {
+                audio_output.set_speed_arc(pipeline.speed.clone());
+                pipeline.avsync.set_audio_clock(audio_output.clock());
+                pipeline.avsync.set_speed_arc(pipeline.speed.clone());
+                let p = pipeline.clone();
+                let reporter = pipeline.clone();
+                let trace = tracing::info_span!("dyl_worker", trace_id);
+                let handle = std::thread::Builder::new()
+                    .name(format!("dyl-audio-{trace_id}"))
+                    .spawn(move || {
+                        let _trace = trace.enter();
+                        Self::run_thread(|| {
+                            audio_output_loop(
+                                p,
+                                audio_output,
+                                audio_frame_rx,
+                                has_video,
+                                audio_mode,
+                            )
+                        })
+                        .unwrap_or_else(|e| reporter.report_failure("audio output thread", &e));
+                    })
+                    .map_err(|e| dyl_core::DylError::Internal(format!("spawn audio: {e}")))?;
+                pipeline.thread_handles.lock().push(handle);
+            }
+
+            if let (Some(subtitle_pkt_rx), Some(sub_engine)) = (subtitle_pkt_rx, subtitle_engine) {
+                if let Some(script) = subtitle_script.as_deref() {
+                    sub_engine.lock().apply_embedded_script(script);
+                }
+                let p = pipeline.clone();
+                let reporter = pipeline.clone();
+                let trace = tracing::info_span!("dyl_worker", trace_id);
+                let handle = std::thread::Builder::new()
+                    .name(format!("dyl-subtitle-{trace_id}"))
+                    .spawn(move || {
+                        let _trace = trace.enter();
+                        Self::run_thread(|| {
+                            subtitle_decode_loop(
+                                p,
+                                subtitle_pkt_rx,
+                                sub_engine,
+                                subtitle_codec,
+                                bitmap_decoder,
+                            )
+                        })
+                        .unwrap_or_else(|e| reporter.report_failure("subtitle thread", &e));
+                    })
+                    .map_err(|e| dyl_core::DylError::Internal(format!("spawn subtitle: {e}")))?;
+                pipeline.thread_handles.lock().push(handle);
+            }
+
+            Ok(())
+        })();
+        spawn_result?;
+        tracing::info!(
+            "Pipeline started: {} threads",
+            pipeline.thread_handles.lock().len()
+        );
+        stop_guard.0.take();
+        Ok(PipelineHandle {
+            pipeline: Some(pipeline),
+        })
+    }
+
+    fn run_thread<F>(f: F) -> dyl_core::Result<()>
+    where
+        F: FnOnce() -> dyl_core::Result<()>,
+    {
+        Pipeline::run_thread(f)
+    }
+}
+
 impl Pipeline {
     pub fn new(event_tx: Sender<PipelineEventMsg>, session: u64) -> Self {
         Self::new_with_trace_id(event_tx, session, 0)
@@ -130,12 +423,14 @@ impl Pipeline {
         Self {
             avsync,
             seek_request: Arc::new(Mutex::new(None)),
+            seek_commit: Arc::new(Mutex::new(())),
             seek_generation,
             position_us: Arc::new(AtomicU64::new(0)),
             seek_target_us: Arc::new(AtomicU64::new(0)),
             duration_us: Arc::new(AtomicU64::new(0)),
             demux_complete: Arc::new(AtomicBool::new(false)),
             ended: Arc::new(AtomicBool::new(false)),
+            failure_reported: Arc::new(AtomicBool::new(false)),
             demux_progress: Arc::new(AtomicU64::new(0)),
             shutdown: Arc::new(AtomicBool::new(false)),
             paused,
@@ -298,25 +593,25 @@ impl Pipeline {
         }
     }
 
-    /// 启动 pipeline — 创建 demux/decode/render/audio/subtitle 线程
+    /// 准备 pipeline — 打开解码器与音频设备，但不触碰共享输出、字幕引擎或启动线程。
     ///
-    /// 接受已打开的 demuxer，避免重复打开文件。
-    /// `subtitle_engine` 用于内嵌字幕流的解码和渲染。
+    /// 控制线程校验 load generation/request_id 后调用 [`PreparedPipeline::start`]，
+    /// 过期 worker 的结果只会被丢弃，不会污染当前会话。
     #[allow(clippy::too_many_arguments)]
-    pub fn start(
-        &mut self,
+    pub fn prepare(
+        mut self,
         url: &str,
         mut demuxer: Box<dyn Demuxer>,
-        output: Arc<OutputSlot>,
         duration_secs: f64,
         video_info: Option<VideoInfo>,
         audio_info: Option<AudioInfo>,
         subtitle_engine: Option<Arc<Mutex<SubtitleEngine>>>,
+        prepared_fonts: Option<dyl_subtitle::PreparedSubtitleFonts>,
         decode_policy: dyl_ffmpeg::hwaccel::Policy,
         gpu_device: Option<dyl_ffmpeg::GpuDeviceHandle>,
-    ) -> dyl_core::Result<()> {
+    ) -> dyl_core::Result<PreparedPipeline> {
         tracing::info!(
-            "Pipeline::start: url={}, duration={:.2}s",
+            "Pipeline::prepare: url={}, duration={:.2}s",
             url,
             duration_secs
         );
@@ -329,7 +624,6 @@ impl Pipeline {
         self.input_stall_timeout = input_stall_grace(url);
 
         // 重置状态
-        output.clear_last_cpu_frame();
         self.shutdown.store(false, Ordering::Release);
         self.demux_complete.store(false, Ordering::Release);
         self.demux_progress.store(0, Ordering::Release);
@@ -371,24 +665,7 @@ impl Pipeline {
         };
         let has_video = video_codec_ctx.is_some() || video_info.is_some();
         let has_subtitle = info.subtitle_stream_index.is_some() && subtitle_engine.is_some();
-
-        // 新管线从 0 开始喂字幕；上一位置的位图 cue 不能留到这一次播放。
-        if let Some(engine) = subtitle_engine.as_ref() {
-            engine.lock().clear_bitmap_cues();
-        }
-
-        // 内嵌字体附件（MKV Attachment）先装进字幕字体索引，再开始喂字幕包：
-        // ASS 的 `Fontname` 可能在第一条字幕出现时就要求这个 face。即使当前没有
-        // 选中内嵌字幕轨，也要装——外挂 ASS 同样可能引用字体组的字体。
-        let embedded_fonts = demuxer.take_embedded_fonts();
-        if let Some(engine) = subtitle_engine.as_ref() {
-            if !embedded_fonts.is_empty() {
-                let mut engine = engine.lock();
-                for font in embedded_fonts {
-                    engine.register_embedded_font(&font.name, font.data);
-                }
-            }
-        }
+        let subtitle_script = info.subtitle_script.clone();
 
         // 创建 channels
         // 载荷带 seek generation：seek 后在途的旧 generation 数据由消费端直接丢弃，
@@ -406,56 +683,8 @@ impl Pipeline {
             (None, None)
         };
 
-        // 构建线程共享的 Pipeline 引用
-        // thread_handles 通过 Arc<Mutex<Vec>> 共享，stop() 可从 &self 调用
-        let pipeline = Arc::new(Pipeline {
-            avsync: self.avsync.clone(),
-            seek_request: self.seek_request.clone(),
-            seek_generation: self.seek_generation.clone(),
-            position_us: self.position_us.clone(),
-            seek_target_us: self.seek_target_us.clone(),
-            duration_us: self.duration_us.clone(),
-            demux_complete: self.demux_complete.clone(),
-            ended: self.ended.clone(),
-            demux_progress: self.demux_progress.clone(),
-            shutdown: self.shutdown.clone(),
-            paused: self.paused.clone(),
-            input_stall_timeout: self.input_stall_timeout,
-            first_frame_ready: self.first_frame_ready.clone(),
-            volume: self.volume.clone(),
-            muted: self.muted.clone(),
-            speed: self.speed.clone(),
-            speed_generation: self.speed_generation.clone(),
-            audio_mode: self.audio_mode.clone(),
-            event_tx: self.event_tx.clone(),
-            session: self.session,
-            trace_id: self.trace_id,
-            // 解码线程在运行中回退软解时要改这里，引擎 publish 时读到新后端
-            decode_device: self.decode_device.clone(),
-            gpu_texture_disabled: self.gpu_texture_disabled.clone(),
-            decode_is_zero_copy: self.decode_is_zero_copy.clone(),
-            thread_handles: self.thread_handles.clone(),
-        });
-
-        // 将 GPU 纹理导入失败标志传递给渲染线程（通过 OutputSlot → ExternalRenderer）
-        output.set_gpu_texture_disabled_flag(self.gpu_texture_disabled.clone());
-
-        // 1. Demux 线程
-        let p = pipeline.clone();
-        let reporter = pipeline.clone();
-        let h = std::thread::Builder::new()
-            .name(format!("dyl-demux-{}", self.trace_id))
-            .spawn(move || {
-                Self::run_thread(|| {
-                    demux_loop(p, demuxer, video_pkt_tx, audio_pkt_tx, subtitle_pkt_tx)
-                })
-                .unwrap_or_else(|e| reporter.report_failure("demux thread", &e));
-            })
-            .map_err(|e| dyl_core::DylError::Internal(format!("spawn demux: {e}")))?;
-        self.thread_handles.lock().push(h);
-
-        // 2. Video decode 线程
-        if has_video {
+        // 1. 视频解码器（线程由控制线程在提交后启动）
+        let video_decoder: Option<Box<dyn VideoDecoder>> = if has_video {
             let hw_v2 = if matches!(decode_policy, dyl_ffmpeg::hwaccel::Policy::ZeroCopy) {
                 gpu_device.and_then(|dev| {
                     dyl_ffmpeg::HwDeviceV2::from_gpu_device(dev)
@@ -479,20 +708,10 @@ impl Pipeline {
             };
             self.set_decode_is_zero_copy(decoder.is_zero_copy());
             self.set_decode_device(decoder.hardware_device());
-            let video_decoder: Box<dyn VideoDecoder> = Box::new(decoder);
-            let p = pipeline.clone();
-            let reporter = pipeline.clone();
-            let h = std::thread::Builder::new()
-                .name(format!("dyl-vdecode-{}", self.trace_id))
-                .spawn(move || {
-                    Self::run_thread(|| {
-                        video_decode_loop(p, video_decoder, video_pkt_rx, video_frame_tx)
-                    })
-                    .unwrap_or_else(|e| reporter.report_failure("video decode thread", &e));
-                })
-                .map_err(|e| dyl_core::DylError::Internal(format!("spawn vdecode: {e}")))?;
-            self.thread_handles.lock().push(h);
-        }
+            Some(Box::new(decoder))
+        } else {
+            None
+        };
 
         // 输出模式：只在设备真的接受 IEC 61937 子格式时才走直通；
         // 否则必须明确告警并回退 PCM，不能静默把压缩流交给 PCM 后端。
@@ -505,7 +724,7 @@ impl Pipeline {
             .audio_codec_id
             .and_then(|codec| codec.passthrough_codec())
             .filter(|codec| passthrough_supported(*codec));
-        let (audio_mode, mut audio_output): (AudioOutputMode, Box<dyn AudioOutput>) =
+        let (audio_mode, audio_output): (AudioOutputMode, Box<dyn AudioOutput>) =
             match supported_codec {
                 Some(codec) => {
                     let mut out = create_passthrough_output(codec);
@@ -518,22 +737,22 @@ impl Pipeline {
                     match out.init(&format) {
                         Ok(()) => (AudioOutputMode::Passthrough(codec), out),
                         Err(e) => {
-                            tracing::warn!(
+                            let message = format!(
                                 "{} passthrough init failed ({e}); falling back to PCM",
                                 codec.as_str()
                             );
-                            let mut pcm = create_default_output();
+                            tracing::warn!("{}", message);
+                            self.emit(crate::event::PipelineEvent::Warning {
+                                code: "audio_passthrough".into(),
+                                message,
+                            });
+                            let pcm = create_default_output();
                             let pcm_format = dyl_core::AudioFormat::new(
                                 rate,
                                 channels,
                                 info.audio_channel_layout.clone(),
                             );
-                            let out: Box<dyn AudioOutput> = if let Err(e) = pcm.init(&pcm_format) {
-                                tracing::warn!("audio init failed ({e}); using NullAudioOutput");
-                                Box::new(NullAudioOutput::new())
-                            } else {
-                                pcm
-                            };
+                            let out = init_pcm_output(&self, pcm, &pcm_format);
                             (AudioOutputMode::Pcm, out)
                         }
                     }
@@ -545,121 +764,57 @@ impl Pipeline {
                             codec.as_str()
                         );
                     }
-                    let mut out = create_default_output();
+                    let out = create_default_output();
                     let format = dyl_core::AudioFormat::new(
                         rate,
                         channels,
                         info.audio_channel_layout.clone(),
                     );
-                    let out: Box<dyn AudioOutput> = if let Err(e) = out.init(&format) {
-                        tracing::warn!("audio init failed ({e}); using NullAudioOutput");
-                        Box::new(NullAudioOutput::new())
-                    } else {
-                        out
-                    };
+                    let out = init_pcm_output(&self, out, &format);
                     (AudioOutputMode::Pcm, out)
                 }
             };
         *self.audio_mode.lock() = audio_mode;
 
-        // 3. Audio decode 线程
-        if audio_codec_ctx.is_some() || audio_info.is_some() {
-            let audio_decoder: Box<dyn AudioDecoder> = if let Some(ctx) = audio_codec_ctx {
-                Box::new(FfmpegAudioDecoder::from_stream_context(ctx)?)
+        // 2. 音频解码器
+        let audio_decoder: Option<Box<dyn AudioDecoder>> =
+            if audio_codec_ctx.is_some() || audio_info.is_some() {
+                let decoder = if let Some(ctx) = audio_codec_ctx {
+                    Box::new(FfmpegAudioDecoder::from_stream_context(ctx)?)
+                } else {
+                    Box::new(FfmpegAudioDecoder::new())
+                };
+                Some(decoder)
             } else {
-                Box::new(FfmpegAudioDecoder::new())
+                None
             };
-            let p = pipeline.clone();
-            let reporter = pipeline.clone();
-            let h = std::thread::Builder::new()
-                .name(format!("dyl-adecode-{}", self.trace_id))
-                .spawn(move || {
-                    Self::run_thread(|| {
-                        audio_decode_loop(
-                            p,
-                            audio_decoder,
-                            audio_pkt_rx,
-                            audio_frame_tx,
-                            audio_mode,
-                        )
-                    })
-                    .unwrap_or_else(|e| reporter.report_failure("audio decode thread", &e));
-                })
-                .map_err(|e| dyl_core::DylError::Internal(format!("spawn adecode: {e}")))?;
-            self.thread_handles.lock().push(h);
-        }
 
-        // 4. Render 线程
-        {
-            let p = pipeline.clone();
-            let reporter = pipeline.clone();
-            let output = output.clone();
-            let h = std::thread::Builder::new()
-                .name(format!("dyl-render-{}", self.trace_id))
-                .spawn(move || {
-                    Self::run_thread(|| {
-                        render_loop(p, output, video_frame_rx, duration_secs, has_video)
-                    })
-                    .unwrap_or_else(|e| reporter.report_failure("render thread", &e));
-                })
-                .map_err(|e| dyl_core::DylError::Internal(format!("spawn render: {e}")))?;
-            self.thread_handles.lock().push(h);
-        }
-
-        // 5. Audio output 线程
-        {
-            tracing::info!(
-                "Pipeline::start: audio output initialized ({:?}), spawning thread...",
-                audio_mode
-            );
-            audio_output.set_speed_arc(self.speed.clone());
-            self.avsync.set_audio_clock(audio_output.clock());
-            self.avsync.set_speed_arc(self.speed.clone());
-            let p = pipeline.clone();
-            let reporter = pipeline.clone();
-            let h = std::thread::Builder::new()
-                .name(format!("dyl-audio-{}", self.trace_id))
-                .spawn(move || {
-                    tracing::info!("audio thread closure entered");
-                    Self::run_thread(|| {
-                        audio_output_loop(p, audio_output, audio_frame_rx, has_video, audio_mode)
-                    })
-                    .unwrap_or_else(|e| reporter.report_failure("audio output thread", &e));
-                })
-                .map_err(|e| dyl_core::DylError::Internal(format!("spawn audio: {e}")))?;
-            self.thread_handles.lock().push(h);
-            tracing::info!("Pipeline::start: audio thread spawned");
-        }
-
-        // 6. Subtitle decode 线程（仅在有内嵌字幕时启动）
-        if let (Some(subtitle_pkt_rx), Some(sub_engine)) = (subtitle_pkt_rx, subtitle_engine) {
-            // 内封 ASS/SSA 的样式表与 PlayRes 在字幕流的 CodecPrivate（脚本头）里，
-            // 事件本身由解码线程逐包喂入。不先装样式，自建渲染器只能落回 config
-            // 默认值 —— 字号、颜色、描边、边距就不是字幕作者设定的那套。
-            if let Some(script) = info.subtitle_script.as_deref() {
-                sub_engine.lock().apply_embedded_script(script);
-            }
-            let codec = info.subtitle_codec_id;
-            let p = pipeline.clone();
-            let reporter = pipeline.clone();
-            let h = std::thread::Builder::new()
-                .name(format!("dyl-subtitle-{}", self.trace_id))
-                .spawn(move || {
-                    Self::run_thread(|| {
-                        subtitle_decode_loop(p, subtitle_pkt_rx, sub_engine, codec, bitmap_decoder)
-                    })
-                    .unwrap_or_else(|e| reporter.report_failure("subtitle thread", &e));
-                })
-                .map_err(|e| dyl_core::DylError::Internal(format!("spawn subtitle: {e}")))?;
-            self.thread_handles.lock().push(h);
-            tracing::info!("Pipeline::start: subtitle thread spawned");
-        }
-
-        tracing::info!(
-            "Pipeline started: {} threads",
-            self.thread_handles.lock().len()
-        );
-        Ok(())
+        Ok(PreparedPipeline {
+            pipeline: self,
+            url: url.to_string(),
+            duration_secs,
+            has_video,
+            demuxer,
+            video_decoder,
+            audio_decoder,
+            audio_output,
+            audio_mode,
+            video_pkt_tx,
+            audio_pkt_tx,
+            video_pkt_rx,
+            audio_pkt_rx,
+            video_frame_tx,
+            video_frame_rx,
+            audio_frame_tx,
+            audio_frame_rx,
+            subtitle_pkt_tx,
+            subtitle_pkt_rx,
+            subtitle_engine,
+            subtitle_codec: info.subtitle_codec_id,
+            bitmap_decoder,
+            prepared_fonts,
+            subtitle_script,
+        })
     }
 
     /// 仅置位 shutdown 标志，不 join 线程
@@ -677,9 +832,14 @@ impl Pipeline {
         tracing::info!("Pipeline::stop");
         self.request_shutdown();
 
-        // 取出 thread handles 并逐一 join
+        // 取出 thread handles 并逐一 join；若 stop 意外由工作线程触发，绝不 self-join。
         let handles: Vec<_> = self.thread_handles.lock().drain(..).collect();
+        let current = std::thread::current();
         for handle in handles {
+            if handle.thread().id() == current.id() {
+                tracing::warn!("Pipeline::stop: skipping self-join");
+                continue;
+            }
             let _ = handle.join();
         }
         tracing::info!("Pipeline::stop: all threads joined");
@@ -714,7 +874,8 @@ impl Pipeline {
     ///
     /// 只写日志的话，前端看到的状态还停在 `Playing`，画面却早已静止；错误必须
     /// 作为事件出去，GUI 才能显示错误界面并把状态收敛到 `Error`。
-    fn report_failure(&self, stage: &str, e: &dyl_core::DylError) {
+    pub(crate) fn report_failure(&self, stage: &str, e: &dyl_core::DylError) {
+        self.failure_reported.store(true, Ordering::Release);
         tracing::error!("{stage} error: {e}");
         self.emit(PipelineEvent::Error {
             code: ErrorCode::from(e),
@@ -727,6 +888,7 @@ impl Pipeline {
     /// 卡死在 GUI 上的表现只是"画面静止"：线程还活着、状态还是 `Playing`、命令
     /// 也都返回成功。停滞必须自己成为错误事件，否则前端只能永远等下去。
     pub(crate) fn report_stall(&self, stage: &str, stalled: std::time::Duration) {
+        self.failure_reported.store(true, Ordering::Release);
         let message = format!("{stage}: stalled for {:.1}s", stalled.as_secs_f64());
         tracing::error!("watchdog: {message}");
         self.emit(PipelineEvent::Error {
@@ -765,13 +927,6 @@ pub struct PipelineDiag {
     pub session: u64,
 }
 
-impl Drop for Pipeline {
-    fn drop(&mut self) {
-        // stop() 已经是 &self 方法，直接调用
-        self.stop();
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -800,6 +955,45 @@ mod tests {
                 assert!(message.contains("boom"), "{message}");
             }
             other => panic!("期望 Error 事件，got {other:?}"),
+        }
+    }
+
+    struct FailingAudioOutput;
+
+    impl AudioOutput for FailingAudioOutput {
+        fn init(&mut self, _format: &AudioFormat) -> dyl_core::Result<()> {
+            Err(dyl_core::DylError::Audio("no output device".into()))
+        }
+
+        fn write(&mut self, _frame: &dyl_ffmpeg::AudioFrame) -> dyl_core::Result<()> {
+            Ok(())
+        }
+
+        fn set_volume(&mut self, _volume: f32) {}
+
+        fn volume(&self) -> f32 {
+            1.0
+        }
+    }
+
+    #[test]
+    fn silent_audio_fallback_emits_a_warning() {
+        let (tx, rx) = crossbeam_channel::bounded(8);
+        let pipeline = Pipeline::new(tx, 7);
+        let format = AudioFormat::new(48_000, 2, dyl_core::ChannelLayout::Unspecified);
+        let output = init_pcm_output(&pipeline, Box::new(FailingAudioOutput), &format);
+
+        assert_eq!(output.volume(), 1.0);
+        match rx.recv().expect("silent fallback must be visible") {
+            PipelineEventMsg {
+                session: 7,
+                event: PipelineEvent::Warning { code, message },
+            } => {
+                assert_eq!(code, "audio_output");
+                assert!(message.contains("NullAudioOutput"), "{message}");
+                assert!(message.contains("no output device"), "{message}");
+            }
+            other => panic!("期望音频 Warning，got {other:?}"),
         }
     }
 
@@ -915,6 +1109,47 @@ mod tests {
 
         p.seek_generation.fetch_add(1, Ordering::Release);
         assert_eq!(p.seek_generation.load(Ordering::Acquire), 2);
+    }
+
+    #[test]
+    fn pipeline_handle_drop_stops_and_joins_workers() {
+        let (tx, _rx) = crossbeam_channel::bounded(8);
+        let pipeline = Arc::new(Pipeline::new(tx, 0));
+        let worker_pipeline = pipeline.clone();
+        let worker = std::thread::spawn(move || {
+            while !worker_pipeline.shutdown.load(Ordering::Acquire) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        });
+        pipeline.thread_handles.lock().push(worker);
+
+        drop(PipelineHandle {
+            pipeline: Some(pipeline.clone()),
+        });
+
+        assert!(pipeline.shutdown.load(Ordering::Acquire));
+        assert!(pipeline.thread_handles.lock().is_empty());
+    }
+
+    #[test]
+    fn stop_from_a_worker_never_self_joins() {
+        let (event_tx, _event_rx) = crossbeam_channel::bounded(8);
+        let (ready_tx, ready_rx) = crossbeam_channel::bounded(1);
+        let (go_tx, go_rx) = crossbeam_channel::bounded(1);
+        let (done_tx, done_rx) = crossbeam_channel::bounded(1);
+        let worker = std::thread::spawn(move || {
+            let pipeline = Arc::new(Pipeline::new(event_tx, 0));
+            ready_tx.send(pipeline.clone()).unwrap();
+            go_rx.recv().unwrap();
+            pipeline.stop();
+            done_tx.send(()).unwrap();
+        });
+        let pipeline = ready_rx.recv().unwrap();
+        pipeline.thread_handles.lock().push(worker);
+        go_tx.send(()).unwrap();
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("worker must return without joining itself");
     }
 
     #[test]

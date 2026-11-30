@@ -412,8 +412,17 @@ impl AVSync {
 
     /// 重置（seek / resume 后调用）
     pub fn reset(&self, seek_target: f64) {
+        self.reset_at(seek_target, None);
+    }
+
+    /// 设备重连后重锚：清空旧音频纪元，同时让挂钟从最后已知位置继续推进。
+    pub fn reanchor(&self, position: f64) {
+        self.reset_at(position, Some(Instant::now()));
+    }
+
+    fn reset_at(&self, seek_target: f64, start_instant: Option<Instant>) {
         let mut state = self.state.lock();
-        state.start_instant = None;
+        state.start_instant = start_instant;
         state.base_pts = seek_target;
         state.video_clock = 0.0;
         state.consecutive_drops = 0;
@@ -475,6 +484,30 @@ mod tests {
         clock.set_rate(1000);
         clock.on_write(0, Some(pts));
         clock
+    }
+
+    #[test]
+    fn reanchor_clears_the_old_epoch_and_keeps_a_wall_clock_baseline() {
+        let sync = AVSync::new();
+        let old_clock = audio_at(10.0);
+        sync.set_audio_clock(Some(old_clock.clone()));
+        sync.set_first_frame_time(0.0);
+        assert!((sync.master_clock() - 10.0).abs() < 1e-9);
+
+        sync.reanchor(10.0);
+        let wall_position = sync.master_clock();
+        assert!(
+            (10.0..10.05).contains(&wall_position),
+            "重锚后挂钟必须从最后已知位置继续推进，got {wall_position}"
+        );
+        old_clock.reset();
+        old_clock.on_write(0, Some(9.98));
+        let position = sync.master_clock();
+        assert!(
+            (9.97..10.05).contains(&position),
+            "新 epoch 应建立基线且挂钟从重锚点继续推进，got {position}"
+        );
+        assert!((sync.inspect().floor_pts - 10.0).abs() < 1e-9);
     }
 
     /// 主时钟必须取音频位置，而不是挂钟

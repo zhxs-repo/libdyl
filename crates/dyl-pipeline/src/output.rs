@@ -24,6 +24,23 @@ const END_IDLE_LIMIT: u32 = 20; // ~1s at 50ms/cycle
 /// 那段不能算进预算（见 `audio_output_loop` 里的 `playing_since`）。
 const OUTPUT_STALL_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// 连续音频写入/重连失败上限：达到后必须进入公共 Error，不能无限静音重试。
+const AUDIO_FAILURE_LIMIT: u32 = 5;
+
+fn audio_failure_limit_reached(
+    pipeline: &Pipeline,
+    failures: &mut u32,
+    stage: &str,
+    error: &dyl_core::DylError,
+) -> bool {
+    *failures = failures.saturating_add(1);
+    if *failures < AUDIO_FAILURE_LIMIT {
+        return false;
+    }
+    pipeline.report_failure(stage, error);
+    true
+}
+
 /// 帧已尽（取帧超时或 rx 已关闭）时的播放结束判定，返回 `true` 表示循环应退出
 ///
 /// demux 尚未完成时返回 `false`：帧只是暂时没到，继续等下一个周期。
@@ -39,6 +56,9 @@ fn no_more_frames(
     pipeline: &Pipeline,
     idle_fallback: bool,
 ) -> bool {
+    if pipeline.failure_reported.load(Ordering::Acquire) {
+        return false;
+    }
     if !pipeline.demux_complete.load(Ordering::Acquire) {
         return false;
     }
@@ -178,6 +198,10 @@ pub fn render_loop(
                 // 否则会被当成 ts=0 的落后帧全部丢弃
                 let Some(pts) = frame.pts_secs() else {
                     tracing::debug!("render_loop: frame without pts, displaying untimed");
+                    let _commit = pipeline.seek_commit.lock();
+                    if stamped.generation != pipeline.seek_generation.load(Ordering::Acquire) {
+                        continue;
+                    }
                     let _ = output.submit(&frame);
                     continue;
                 };
@@ -199,6 +223,10 @@ pub fn render_loop(
 
                 match pipeline.avsync.video_sync_decision(pts) {
                     VideoSyncDecision::Display => {
+                        let _commit = pipeline.seek_commit.lock();
+                        if stamped.generation != pipeline.seek_generation.load(Ordering::Acquire) {
+                            continue;
+                        }
                         rendered_frames += 1;
                         if rendered_frames.is_multiple_of(30) {
                             tracing::info!("render_loop: rendered {} frames", rendered_frames);
@@ -222,7 +250,8 @@ pub fn render_loop(
                             // 容易撞上）：这一帧已是旧位置的内容，再拿去决策只会被判成
                             // "落后太多"而强制上屏 —— 画面回跳 + `AVSync: re-sync` 告警。
                             // 入口处的 generation / pre-roll 两道闸门必须在这里重验
-                            if stamped.generation < pipeline.seek_generation.load(Ordering::Acquire)
+                            if stamped.generation
+                                != pipeline.seek_generation.load(Ordering::Acquire)
                                 || is_pre_roll_frame(pts, pipeline.seek_target_secs())
                             {
                                 continue 'outer;
@@ -247,6 +276,10 @@ pub fn render_loop(
                                     continue 'outer;
                                 }
                             }
+                        }
+                        let _commit = pipeline.seek_commit.lock();
+                        if stamped.generation != pipeline.seek_generation.load(Ordering::Acquire) {
+                            continue 'outer;
                         }
                         rendered_frames += 1;
                         pipeline.position_us.store(
@@ -342,15 +375,20 @@ pub fn audio_output_loop(
     if let Some(clock) = &clock {
         clock.set_generation(last_seek_gen);
     }
-    // 设备一时装不下的那一帧留在这里，下一轮重试
-    let mut pending: Option<AudioData> = None;
+    // 设备一时装不下的那一帧留在这里，下一轮重试；保留 generation 供写入前最终校验
+    let mut pending: Option<Stamped<AudioData>> = None;
     // 音频流读完（发送端关闭）后等设备把缓冲排空，见循环末尾
     let mut stream_eof = false;
     let mut drain_deadline: Option<std::time::Instant> = None;
     // 设备停摆一次只报一次，写入成功即重新武装
     let mut stall_reported = false;
+    // 连续写入/重连失败达到上限后转公共 Error，避免无限静音重试
+    let mut audio_write_failures = 0;
+    let mut reinit_failures = 0;
     // 本轮"正在播放"的起点，恢复时重新计时
     let mut playing_since = Instant::now();
+    // 重连成功后丢弃这个时间点之前的旧音频帧
+    let mut reinit_floor: Option<f64> = None;
 
     loop {
         if pipeline.shutdown.load(Ordering::Acquire) {
@@ -402,6 +440,7 @@ pub fn audio_output_loop(
                 clock.set_generation(current_gen);
             }
             pending = None;
+            reinit_floor = None;
         }
 
         // 变速：缓冲里是按旧速率重采样过的 PCM，放完它们之前新速率听不见，
@@ -416,13 +455,32 @@ pub fn audio_output_loop(
         // 设备变化：cpal/AAudio 的 error callback 设置了 needs_reinit flag
         //（耳机拔插、蓝牙断开、USB 设备移除等）。检测到后重建音频输出连接：
         // drop 旧 stream → 重新获取默认设备 → 建新 stream。
-        // 缓冲、转换器、时钟在 reinit 内部已重置，pending 是源帧可以保留。
+        // pending 属于旧设备纪元，重连期间可能已过时，必须丢弃；AVSync 先从
+        // 最后已知位置重锚，成功后跳过重连期间积压的旧帧。
         if audio_output.needs_reinit() {
             tracing::info!("audio_output_loop: device change detected, reinit");
+            pipeline.emit(PipelineEvent::Warning {
+                code: "audio_output".into(),
+                message: "audio device changed; reconnecting output".into(),
+            });
+            let position = pipeline.avsync.master_clock().max(0.0);
+            pipeline.avsync.reanchor(position);
+            pipeline
+                .position_us
+                .store((position * 1_000_000.0) as u64, Ordering::Release);
             pending = None;
+            reinit_floor = None;
             stall_reported = false;
             match audio_output.reinit() {
                 Ok(()) => {
+                    let position = pipeline.avsync.master_clock().max(0.0);
+                    pipeline.avsync.reanchor(position);
+                    pipeline
+                        .position_us
+                        .store((position * 1_000_000.0) as u64, Ordering::Release);
+                    reinit_floor = Some(position);
+                    audio_write_failures = 0;
+                    reinit_failures = 0;
                     if let Some(clock) = &clock {
                         clock.set_generation(current_gen);
                     }
@@ -430,9 +488,47 @@ pub fn audio_output_loop(
                 }
                 Err(e) => {
                     tracing::warn!("audio_output_loop: reinit failed: {}, will retry", e);
+                    if audio_failure_limit_reached(
+                        &pipeline,
+                        &mut reinit_failures,
+                        "audio output reinit",
+                        &e,
+                    ) {
+                        break;
+                    }
                     std::thread::sleep(Duration::from_millis(500));
                 }
             }
+            continue;
+        }
+
+        // push 后端可能在上一次写入后仍留着本地残余；无新帧时也要继续推，
+        // 否则 EOF 排空只会等到超时。与 seek 发布互斥，避免把旧代残余推进设备。
+        {
+            let _commit = pipeline.seek_commit.lock();
+            let generation = pipeline.seek_generation.load(Ordering::Acquire);
+            if generation != last_seek_gen {
+                last_seek_gen = generation;
+                audio_output.flush();
+                if let Some(clock) = &clock {
+                    clock.set_generation(generation);
+                }
+                pending = None;
+                reinit_floor = None;
+            }
+            if let Err(e) = audio_output.write_buffered() {
+                tracing::warn!("audio_output write_buffered error: {}", e);
+                if audio_failure_limit_reached(
+                    &pipeline,
+                    &mut audio_write_failures,
+                    "audio output write",
+                    &e,
+                ) {
+                    break;
+                }
+            }
+        }
+        if audio_output.needs_reinit() {
             continue;
         }
 
@@ -441,7 +537,7 @@ pub fn audio_output_loop(
         // （暂停 / seek / shutdown 必须能被及时看到）
         if pending.is_none() && !stream_eof {
             match recv_current(&audio_frame_rx, current_gen, Duration::from_millis(50)) {
-                Ok(stamped) => pending = Some(stamped.item),
+                Ok(stamped) => pending = Some(stamped),
                 Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
                 Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
                     tracing::debug!("audio_frame_rx disconnected, 等待设备排空缓冲");
@@ -451,13 +547,26 @@ pub fn audio_output_loop(
             }
         }
 
-        if let Some(data) = &pending {
+        if let Some(stamped) = &pending {
+            let data = &stamped.item;
             // seek 后解码器从关键帧重解，先吐一段目标之前的采样：不丢就会
-            // 先响一小段本该跳过、而且主时钟地板会拒绝它的声音
-            if is_pre_roll_audio_data(data, pipeline.seek_target_secs()) {
+            // 先响一小段本该跳过、而且主时钟地板会拒绝它的声音。设备重连
+            // 同样要跳过重连期间积压的旧帧。
+            let stale = is_pre_roll_audio_data(data, pipeline.seek_target_secs())
+                || reinit_floor.is_some_and(|floor| is_pre_roll_audio_data(data, floor));
+            if stale {
                 pending = None;
                 continue;
             }
+            // 最终提交与 seek 发布互斥；收到帧后发生的 seek 必须先丢弃这一帧。
+            let _commit = pipeline.seek_commit.lock();
+            if stamped.generation != pipeline.seek_generation.load(Ordering::Acquire) {
+                pending = None;
+                continue;
+            }
+            // 读取当前音量并应用（静音时增益为 0，主时钟照常推进）
+            audio_output.set_volume(pipeline.effective_volume());
+            let mut write_failed = false;
             match data {
                 AudioData::Pcm(frame) => {
                     if !audio_output.accepts(frame) {
@@ -478,20 +587,40 @@ pub fn audio_output_loop(
                         std::thread::sleep(std::time::Duration::from_millis(5));
                         continue;
                     }
-                    // 读取当前音量并应用（静音时增益为 0，主时钟照常推进）
-                    audio_output.set_volume(pipeline.effective_volume());
                     if let Err(e) = audio_output.write(frame) {
                         tracing::warn!("audio_output write error: {}", e);
+                        write_failed = true;
+                        if audio_failure_limit_reached(
+                            &pipeline,
+                            &mut audio_write_failures,
+                            "audio output write",
+                            &e,
+                        ) {
+                            break;
+                        }
                     }
                 }
                 AudioData::Compressed(frame) => {
                     // 直通：不混音、不重采样、不应用音量，比特流原样送给接收端。
                     if let Err(e) = audio_output.write_compressed(frame) {
                         tracing::warn!("audio_output passthrough error: {}", e);
+                        write_failed = true;
+                        if audio_failure_limit_reached(
+                            &pipeline,
+                            &mut audio_write_failures,
+                            "audio output passthrough",
+                            &e,
+                        ) {
+                            break;
+                        }
                     }
                 }
             }
+            if !write_failed {
+                audio_write_failures = 0;
+            }
             pending = None;
+            reinit_floor = None;
             stall_reported = false;
         }
 
@@ -499,16 +628,39 @@ pub fn audio_output_loop(
         // 连同输出设备一起丢掉它们（结尾被截断，主时钟也停在片长之前，EOF 判据
         // 永远等不到）。排空后再走，超时兜底防止设备停摆把线程卡在这里
         if stream_eof {
-            let drained = !audio_output.has_pending_audio();
-            let timed_out = drain_deadline
-                .map(|deadline| std::time::Instant::now() >= deadline)
-                .unwrap_or(false);
-            if drained || timed_out {
-                tracing::debug!(
-                    "audio_output_loop: stream EOF，缓冲{}（等待排空）",
-                    if drained { "已排空" } else { "排空超时" }
-                );
-                break;
+            let mut buffered_write_failed = false;
+            if let Err(e) = audio_output.write_buffered() {
+                tracing::warn!("audio_output EOF write_buffered error: {}", e);
+                buffered_write_failed = true;
+                if audio_failure_limit_reached(
+                    &pipeline,
+                    &mut audio_write_failures,
+                    "audio output EOF write",
+                    &e,
+                ) {
+                    break;
+                }
+            }
+            if !buffered_write_failed {
+                let drained = !audio_output.has_pending_audio();
+                let timed_out = drain_deadline
+                    .map(|deadline| std::time::Instant::now() >= deadline)
+                    .unwrap_or(false);
+                if drained || timed_out {
+                    tracing::debug!(
+                        "audio_output_loop: stream EOF，缓冲{}（等待排空）",
+                        if drained { "已排空" } else { "排空超时" }
+                    );
+                    if timed_out && !drained {
+                        pipeline.report_failure(
+                            "audio output EOF drain",
+                            &dyl_core::DylError::Audio(
+                                "device did not drain before the EOF deadline".into(),
+                            ),
+                        );
+                    }
+                    break;
+                }
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
@@ -523,6 +675,7 @@ mod tests {
     use super::*;
     use crate::event::PipelineEventMsg;
     use crossbeam_channel::bounded;
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 
     fn pipeline() -> (Pipeline, crossbeam_channel::Receiver<PipelineEventMsg>) {
         let (tx, rx) = bounded::<PipelineEventMsg>(16);
@@ -575,6 +728,25 @@ mod tests {
         assert!(rx.try_recv().is_err());
     }
 
+    #[test]
+    fn a_reported_failure_prevents_a_competing_normal_eof() {
+        let (pipeline, events) = pipeline();
+        pipeline.demux_complete.store(true, Ordering::Release);
+        pipeline.report_failure("audio output", &dyl_core::DylError::Audio("boom".into()));
+        let mut idle = 0;
+
+        assert!(!no_more_frames(true, &mut idle, &pipeline, true));
+        assert!(!pipeline.ended.load(Ordering::Acquire));
+        assert!(matches!(
+            events.try_recv(),
+            Ok(PipelineEventMsg {
+                event: PipelineEvent::Error { .. },
+                ..
+            })
+        ));
+        assert!(events.try_recv().is_err(), "致命错误后不得再发 Ended");
+    }
+
     fn audio_frame(pts_secs: f64, frame_secs: f64) -> dyl_ffmpeg::AudioFrame {
         let sample_rate = 48_000u32;
         let channels = 2u32;
@@ -587,6 +759,466 @@ mod tests {
             format: dyl_ffmpeg::SampleFormat::F32,
             samples: vec![0.0; (frame_secs * sample_rate as f64 * channels as f64) as usize],
         }
+    }
+
+    #[derive(Default)]
+    struct MockAudioState {
+        written_pts: Vec<f64>,
+        write_attempts: usize,
+        write_failures: usize,
+        reinit_attempts: usize,
+        reinit_failures: usize,
+        buffered_writes: usize,
+        buffered_failures: usize,
+        pending_checks: usize,
+        local_pending: bool,
+        device_pending: bool,
+        pauses: usize,
+        resumes: usize,
+        flushes: usize,
+    }
+
+    struct MockAudioOutput {
+        state: Arc<parking_lot::Mutex<MockAudioState>>,
+        clock: dyl_audio::AudioClock,
+        needs_reinit: Arc<AtomicBool>,
+        accepts_calls: Arc<AtomicUsize>,
+        shutdown: Arc<AtomicBool>,
+        trigger_reinit_on_first_accept: bool,
+        partial_write: bool,
+        device_pending_forever: bool,
+        seek_generation: Option<Arc<AtomicU64>>,
+        seek_on_buffered_write: Option<u64>,
+        stop_after_writes: usize,
+    }
+
+    impl MockAudioOutput {
+        fn new(shutdown: Arc<AtomicBool>, stop_after_writes: usize) -> Self {
+            Self {
+                state: Arc::new(parking_lot::Mutex::new(MockAudioState::default())),
+                clock: dyl_audio::AudioClock::new(),
+                needs_reinit: Arc::new(AtomicBool::new(false)),
+                accepts_calls: Arc::new(AtomicUsize::new(0)),
+                shutdown,
+                trigger_reinit_on_first_accept: false,
+                partial_write: false,
+                device_pending_forever: false,
+                seek_generation: None,
+                seek_on_buffered_write: None,
+                stop_after_writes,
+            }
+        }
+    }
+
+    impl AudioOutput for MockAudioOutput {
+        fn init(&mut self, _format: &dyl_core::AudioFormat) -> dyl_core::Result<()> {
+            Ok(())
+        }
+
+        fn write(&mut self, frame: &dyl_ffmpeg::AudioFrame) -> dyl_core::Result<()> {
+            let pts = frame.pts_secs().unwrap_or(0.0);
+            let end_pts = pts
+                + frame.samples.len() as f64
+                    / (frame.channels.max(1) as f64 * frame.sample_rate.max(1) as f64);
+            let mut state = self.state.lock();
+            state.write_attempts += 1;
+            if state.write_failures > 0 {
+                state.write_failures -= 1;
+                return Err(dyl_core::DylError::Audio("mock write failure".into()));
+            }
+            state.written_pts.push(pts);
+            if self.partial_write {
+                state.local_pending = true;
+                state.device_pending = true;
+            }
+            let written = state.written_pts.len();
+            drop(state);
+            self.clock.on_write(0, Some(end_pts));
+            if self.stop_after_writes > 0 && written >= self.stop_after_writes {
+                self.shutdown.store(true, Ordering::Release);
+            }
+            Ok(())
+        }
+
+        fn set_volume(&mut self, _volume: f32) {}
+
+        fn volume(&self) -> f32 {
+            1.0
+        }
+
+        fn accepts(&self, _frame: &dyl_ffmpeg::AudioFrame) -> bool {
+            let call = self.accepts_calls.fetch_add(1, Ordering::SeqCst);
+            if self.trigger_reinit_on_first_accept && call == 0 {
+                self.needs_reinit.store(true, Ordering::Release);
+                false
+            } else {
+                true
+            }
+        }
+
+        fn clock(&self) -> Option<dyl_audio::AudioClock> {
+            Some(self.clock.clone())
+        }
+
+        fn pause(&mut self) -> dyl_core::Result<()> {
+            self.state.lock().pauses += 1;
+            Ok(())
+        }
+
+        fn resume(&mut self) -> dyl_core::Result<()> {
+            self.state.lock().resumes += 1;
+            Ok(())
+        }
+
+        fn flush(&mut self) {
+            let mut state = self.state.lock();
+            state.flushes += 1;
+            state.local_pending = false;
+            state.device_pending = false;
+            drop(state);
+            self.clock.reset();
+        }
+
+        fn write_buffered(&mut self) -> dyl_core::Result<()> {
+            let mut state = self.state.lock();
+            state.buffered_writes += 1;
+            if state.buffered_failures > 0 {
+                state.buffered_failures -= 1;
+                return Err(dyl_core::DylError::Audio(
+                    "mock buffered write failure".into(),
+                ));
+            }
+            state.local_pending = false;
+            if let (Some(generation), Some(value)) =
+                (&self.seek_generation, self.seek_on_buffered_write)
+            {
+                generation.store(value, Ordering::Release);
+            }
+            Ok(())
+        }
+
+        fn has_pending_audio(&self) -> bool {
+            let mut state = self.state.lock();
+            state.pending_checks += 1;
+            if !self.device_pending_forever && state.pending_checks >= 3 {
+                state.device_pending = false;
+            }
+            state.local_pending || state.device_pending
+        }
+
+        fn needs_reinit(&self) -> bool {
+            self.needs_reinit.load(Ordering::Acquire)
+        }
+
+        fn reinit(&mut self) -> dyl_core::Result<()> {
+            let fail = {
+                let mut state = self.state.lock();
+                state.reinit_attempts += 1;
+                if state.reinit_failures > 0 {
+                    state.reinit_failures -= 1;
+                    true
+                } else {
+                    false
+                }
+            };
+            self.clock.reset();
+            if fail {
+                return Err(dyl_core::DylError::Audio("mock reinit failure".into()));
+            }
+            self.needs_reinit.store(false, Ordering::Release);
+            let mut state = self.state.lock();
+            state.local_pending = false;
+            state.device_pending = false;
+            Ok(())
+        }
+    }
+
+    fn send_audio(
+        tx: &crossbeam_channel::Sender<Stamped<AudioData>>,
+        generation: u64,
+        pts_secs: f64,
+    ) {
+        tx.send(Stamped::new(
+            generation,
+            AudioData::Pcm(audio_frame(pts_secs, 0.02)),
+        ))
+        .unwrap();
+    }
+
+    fn wait_until(mut ready: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !ready() {
+            assert!(Instant::now() < deadline, "condition did not become ready");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn reinit_reanchors_avsync_and_discards_the_old_pending_frame() {
+        let (pipeline, events) = pipeline();
+        let pipeline = Arc::new(pipeline);
+        let avsync = pipeline.avsync.clone();
+        let position_us = pipeline.position_us.clone();
+        let mut output = MockAudioOutput::new(pipeline.shutdown.clone(), 1);
+        output.trigger_reinit_on_first_accept = true;
+        output.clock.set_rate(48_000);
+        output.clock.on_write(0, Some(3.0));
+        avsync.set_audio_clock(Some(output.clock.clone()));
+        avsync.set_first_frame_time(0.0);
+        assert!((avsync.master_clock() - 3.0).abs() < 1e-9);
+        let state = output.state.clone();
+        let (tx, rx) = bounded(8);
+        send_audio(&tx, 0, 3.0);
+        send_audio(&tx, 0, 3.2);
+        drop(tx);
+
+        std::thread::spawn(move || {
+            audio_output_loop(pipeline, Box::new(output), rx, false, AudioOutputMode::Pcm).unwrap();
+        })
+        .join()
+        .unwrap();
+
+        let state = state.lock();
+        assert_eq!(state.reinit_attempts, 1);
+        assert_eq!(state.written_pts.len(), 1);
+        assert!((state.written_pts[0] - 3.2).abs() < 1e-9);
+        assert!((avsync.inspect().floor_pts - 3.0).abs() < 0.05);
+        assert!((position_us.load(Ordering::Acquire) as f64 / 1_000_000.0 - 3.0).abs() < 0.05);
+        match events.try_recv().expect("device change must be visible") {
+            PipelineEventMsg {
+                event: PipelineEvent::Warning { code, message },
+                ..
+            } => {
+                assert_eq!(code, "audio_output");
+                assert!(message.contains("reconnecting"), "{message}");
+            }
+            other => panic!("期望音频设备 Warning，got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn persistent_audio_write_failure_becomes_a_public_error() {
+        let (pipeline, events) = pipeline();
+        let pipeline = Arc::new(pipeline);
+        let output = MockAudioOutput::new(pipeline.shutdown.clone(), 0);
+        output.state.lock().write_failures = usize::MAX;
+        let state = output.state.clone();
+        let (tx, rx) = bounded(8);
+        for index in 0..AUDIO_FAILURE_LIMIT {
+            send_audio(&tx, 0, 1.0 + f64::from(index) * 0.02);
+        }
+        drop(tx);
+
+        audio_output_loop(pipeline, Box::new(output), rx, false, AudioOutputMode::Pcm).unwrap();
+
+        assert_eq!(state.lock().write_attempts, AUDIO_FAILURE_LIMIT as usize);
+        match events
+            .try_recv()
+            .expect("persistent write failure must be visible")
+        {
+            PipelineEventMsg {
+                event: PipelineEvent::Error { code, message },
+                ..
+            } => {
+                assert_eq!(code, dyl_core::contract::ErrorCode::Audio);
+                assert!(message.contains("audio output write"), "{message}");
+                assert!(message.contains("mock write failure"), "{message}");
+            }
+            other => panic!("期望音频 Error，got {other:?}"),
+        }
+        assert!(events.try_recv().is_err(), "同一次故障不应重复上报");
+    }
+
+    #[test]
+    fn persistent_buffered_write_failure_becomes_a_public_error() {
+        let (pipeline, events) = pipeline();
+        let pipeline = Arc::new(pipeline);
+        let output = MockAudioOutput::new(pipeline.shutdown.clone(), 0);
+        output.state.lock().buffered_failures = usize::MAX;
+        let state = output.state.clone();
+        let (tx, rx) = bounded(1);
+        drop(tx);
+
+        audio_output_loop(pipeline, Box::new(output), rx, false, AudioOutputMode::Pcm).unwrap();
+
+        assert_eq!(state.lock().buffered_writes, AUDIO_FAILURE_LIMIT as usize);
+        assert!(matches!(
+            events.try_recv(),
+            Ok(PipelineEventMsg {
+                event: PipelineEvent::Error { code, .. },
+                ..
+            }) if code == dyl_core::contract::ErrorCode::Audio
+        ));
+    }
+
+    #[test]
+    fn failed_reinit_retries_and_skips_audio_queued_during_the_outage() {
+        let (pipeline, _events) = pipeline();
+        let pipeline = Arc::new(pipeline);
+        let output = MockAudioOutput::new(pipeline.shutdown.clone(), 1);
+        output.needs_reinit.store(true, Ordering::Release);
+        output.state.lock().reinit_failures = 1;
+        output.clock.set_rate(48_000);
+        output.clock.on_write(0, Some(2.0));
+        pipeline.avsync.set_audio_clock(Some(output.clock.clone()));
+        pipeline.avsync.set_first_frame_time(0.0);
+        let state = output.state.clone();
+        let (tx, rx) = bounded(8);
+        send_audio(&tx, 0, 2.0);
+        send_audio(&tx, 0, 2.1);
+        send_audio(&tx, 0, 4.0);
+        drop(tx);
+
+        std::thread::spawn(move || {
+            audio_output_loop(pipeline, Box::new(output), rx, false, AudioOutputMode::Pcm).unwrap();
+        })
+        .join()
+        .unwrap();
+
+        let state = state.lock();
+        assert_eq!(state.reinit_attempts, 2);
+        assert_eq!(state.written_pts, vec![4.0]);
+    }
+
+    #[test]
+    fn eof_retries_buffered_writes_and_waits_for_the_device_queue() {
+        let (pipeline, _events) = pipeline();
+        let pipeline = Arc::new(pipeline);
+        let mut output = MockAudioOutput::new(pipeline.shutdown.clone(), 0);
+        output.partial_write = true;
+        let state = output.state.clone();
+        let (tx, rx) = bounded(8);
+        send_audio(&tx, 0, 1.0);
+        drop(tx);
+
+        std::thread::spawn(move || {
+            audio_output_loop(pipeline, Box::new(output), rx, false, AudioOutputMode::Pcm).unwrap();
+        })
+        .join()
+        .unwrap();
+
+        let state = state.lock();
+        assert!(state.buffered_writes >= 3);
+        assert_eq!(state.pending_checks, 3);
+        assert!(!state.local_pending);
+        assert!(!state.device_pending);
+    }
+
+    #[test]
+    fn eof_drain_timeout_is_a_public_error_not_a_successful_end() {
+        let (pipeline, events) = pipeline();
+        let pipeline = Arc::new(pipeline);
+        let mut output = MockAudioOutput::new(pipeline.shutdown.clone(), 0);
+        output.partial_write = true;
+        output.device_pending_forever = true;
+        let (tx, rx) = bounded(8);
+        send_audio(&tx, 0, 1.0);
+        drop(tx);
+
+        audio_output_loop(pipeline, Box::new(output), rx, false, AudioOutputMode::Pcm).unwrap();
+
+        match events
+            .try_recv()
+            .expect("EOF drain timeout must be visible")
+        {
+            PipelineEventMsg {
+                event: PipelineEvent::Error { code, message },
+                ..
+            } => {
+                assert_eq!(code, dyl_core::contract::ErrorCode::Audio);
+                assert!(message.contains("EOF drain"), "{message}");
+            }
+            other => panic!("期望音频 Error，got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn seek_after_generation_snapshot_discards_the_pending_audio_frame() {
+        let (pipeline, _events) = pipeline();
+        let pipeline = Arc::new(pipeline);
+        let mut output = MockAudioOutput::new(pipeline.shutdown.clone(), 0);
+        output.seek_generation = Some(pipeline.seek_generation.clone());
+        output.seek_on_buffered_write = Some(1);
+        let state = output.state.clone();
+        let (tx, rx) = bounded(8);
+        send_audio(&tx, 0, 1.0);
+        send_audio(&tx, 1, 5.0);
+        drop(tx);
+
+        audio_output_loop(pipeline, Box::new(output), rx, false, AudioOutputMode::Pcm).unwrap();
+
+        let state = state.lock();
+        assert_eq!(state.written_pts, vec![5.0]);
+        assert!(state.flushes >= 1, "seek 必须冲掉旧代设备缓冲");
+    }
+
+    #[test]
+    fn pause_seek_and_resume_flush_before_new_audio() {
+        let (pipeline, _events) = pipeline();
+        let pipeline = Arc::new(pipeline);
+        let output = MockAudioOutput::new(pipeline.shutdown.clone(), 0);
+        let state = output.state.clone();
+        let (tx, rx) = bounded(8);
+        send_audio(&tx, 0, 1.0);
+        let pipeline_for_thread = pipeline.clone();
+        let handle = std::thread::spawn(move || {
+            audio_output_loop(
+                pipeline_for_thread,
+                Box::new(output),
+                rx,
+                false,
+                AudioOutputMode::Pcm,
+            )
+            .unwrap();
+        });
+
+        wait_until(|| !state.lock().written_pts.is_empty());
+        pipeline.paused.store(true, Ordering::Release);
+        wait_until(|| state.lock().pauses == 1);
+        pipeline.seek_generation.store(1, Ordering::Release);
+        send_audio(&tx, 0, 0.5);
+        send_audio(&tx, 1, 5.0);
+        drop(tx);
+        pipeline.paused.store(false, Ordering::Release);
+        handle.join().unwrap();
+
+        let state = state.lock();
+        assert_eq!(state.resumes, 1);
+        assert_eq!(state.flushes, 1);
+        assert!(state
+            .written_pts
+            .iter()
+            .any(|pts| (*pts - 5.0).abs() < 1e-9));
+        assert!(!state
+            .written_pts
+            .iter()
+            .any(|pts| (*pts - 0.5).abs() < 1e-9));
+    }
+
+    #[test]
+    fn shutdown_interrupts_a_paused_output_loop() {
+        let (pipeline, _events) = pipeline();
+        let pipeline = Arc::new(pipeline);
+        let output = MockAudioOutput::new(pipeline.shutdown.clone(), 0);
+        let state = output.state.clone();
+        let (_tx, rx) = bounded(8);
+        pipeline.paused.store(true, Ordering::Release);
+        let pipeline_for_thread = pipeline.clone();
+        let handle = std::thread::spawn(move || {
+            audio_output_loop(
+                pipeline_for_thread,
+                Box::new(output),
+                rx,
+                false,
+                AudioOutputMode::Pcm,
+            )
+            .unwrap();
+        });
+
+        wait_until(|| state.lock().pauses == 1);
+        pipeline.shutdown.store(true, Ordering::Release);
+        handle.join().unwrap();
+        assert_eq!(state.lock().resumes, 0);
     }
 
     /// exact seek：关键帧到目标之间的视频帧不得上屏，否则进度条往回跳
@@ -649,6 +1281,64 @@ mod tests {
             planes: vec![],
             gpu_texture: None,
         }
+    }
+
+    fn untimed_video_frame() -> dyl_ffmpeg::VideoFrame {
+        let mut frame = video_frame(0.0);
+        frame.pts = None;
+        frame
+    }
+
+    #[test]
+    fn seek_before_untimed_frame_commit_drops_it() {
+        let (pipeline, _events) = pipeline();
+        let pipeline = Arc::new(pipeline);
+        let submitted = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let slot = OutputSlot::new(Box::new(RecordingOutput {
+            submitted: submitted.clone(),
+        }));
+        let (tx, rx) = bounded(8);
+        let commit = pipeline.seek_commit.clone();
+        let _guard = commit.lock();
+        tx.send(Stamped::new(0, Arc::new(untimed_video_frame())))
+            .unwrap();
+        let render_pipeline = pipeline.clone();
+        let handle = std::thread::spawn(move || {
+            render_loop(render_pipeline, slot, rx, 10.0, true).unwrap();
+        });
+        wait_until(|| tx.is_empty());
+        pipeline.seek_generation.store(1, Ordering::Release);
+        drop(_guard);
+        drop(tx);
+        handle.join().unwrap();
+
+        assert!(submitted.lock().is_empty(), "旧代无时间戳帧不得上屏");
+    }
+
+    #[test]
+    fn seek_before_timed_frame_commit_drops_it() {
+        let (pipeline, _events) = pipeline();
+        let pipeline = Arc::new(pipeline);
+        let submitted = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let slot = OutputSlot::new(Box::new(RecordingOutput {
+            submitted: submitted.clone(),
+        }));
+        let (tx, rx) = bounded(8);
+        let commit = pipeline.seek_commit.clone();
+        let _guard = commit.lock();
+        tx.send(Stamped::new(0, Arc::new(video_frame(1.0))))
+            .unwrap();
+        let render_pipeline = pipeline.clone();
+        let handle = std::thread::spawn(move || {
+            render_loop(render_pipeline, slot, rx, 10.0, true).unwrap();
+        });
+        wait_until(|| tx.is_empty());
+        pipeline.seek_generation.store(1, Ordering::Release);
+        drop(_guard);
+        drop(tx);
+        handle.join().unwrap();
+
+        assert!(submitted.lock().is_empty(), "旧代有时间戳帧不得上屏");
     }
 
     /// 管线级：seek 已发布后，新 generation 的 pre-roll 帧与旧 generation 的残留帧

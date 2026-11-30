@@ -133,6 +133,16 @@ fn handoff<T>(
 const MAX_VIDEO_BUFFER_FRAMES: usize = 8;
 const MAX_AUDIO_BUFFER_FRAMES: usize = 16;
 
+/// 所有解码入口共用同一代际同步点：generation 变化必须先 flush，再接触新包。
+fn sync_seek_generation(pipeline: &Pipeline, last_seek_gen: &mut u64, flush: impl FnOnce()) -> u64 {
+    let generation = pipeline.seek_generation.load(Ordering::Acquire);
+    if generation != *last_seek_gen {
+        flush();
+        *last_seek_gen = generation;
+    }
+    generation
+}
+
 pub fn video_decode_loop(
     pipeline: Arc<Pipeline>,
     mut decoder: Box<dyn VideoDecoder>,
@@ -178,36 +188,40 @@ pub fn video_decode_loop(
             continue;
         }
 
-        // 检查 seek generation，有变化则 flush 解码器
-        let seek_gen = pipeline.seek_generation.load(Ordering::Acquire);
-        if seek_gen != last_seek_gen {
-            last_seek_gen = seek_gen;
+        // 检查 seek generation，有变化则 flush 解码器；keyframe seek 的 target=0
+        // 也必须显式关闭 exact seek 留下的 NonReference discard。
+        let seek_gen = sync_seek_generation(&pipeline, &mut last_seek_gen, || {
             decoder.flush();
-            // pre-roll 阶段：跳过非参考帧（B帧）的解码，加速 seek 响应。
-            // 到达目标位置后由下方 receive_frame 恢复 AVDISCARD_DEFAULT。
-            if pipeline.seek_target_secs() > 0.0 {
-                decoder.set_skip_nonref(true);
-            }
-            tracing::debug!("video decoder flushed (seek_gen={})", seek_gen);
-        }
+            decoder.set_skip_nonref(pipeline.seek_target_secs() > 0.0);
+            tracing::debug!(
+                "video decoder flushed (seek_gen={})",
+                pipeline.seek_generation.load(Ordering::Acquire)
+            );
+        });
 
         match recv_current(&video_pkt_rx, seek_gen, RECV_TIMEOUT) {
             Ok(stamped) => {
                 // 输入到了就是输入到了，即便这一包因刚发生的 seek 被丢掉
                 watch.progress();
-                // 等待期间可能又发生了一次 seek：该包同样属于旧 generation，丢弃
-                let gen_now = pipeline.seek_generation.load(Ordering::Acquire);
+                // 等待期间可能又发生了一次 seek：先同步 decoder，再决定是否提交。
+                // 只比较 generation 而不 flush，会把新包送进仍持有旧帧的 decoder。
+                let gen_now = sync_seek_generation(&pipeline, &mut last_seek_gen, || {
+                    decoder.flush();
+                    decoder.set_skip_nonref(pipeline.seek_target_secs() > 0.0);
+                });
                 if stamped.generation != gen_now {
                     continue;
                 }
 
-                if let Err(e) = decoder.submit_packet(&stamped.item) {
-                    tracing::warn!("video decode submit_packet: {}", e);
-                    continue;
-                }
+                decoder.submit_packet(&stamped.item)?;
                 loop {
                     match decoder.receive_frame() {
                         Ok(Some(frame)) => {
+                            // receive 期间发生 seek： decoder 里可能是旧代输出，
+                            // 本轮不再交接，回到顶部先 flush 再处理新代包。
+                            if pipeline.seek_generation.load(Ordering::Acquire) != gen_now {
+                                break;
+                            }
                             // pre-roll 结束：帧 PTS 已到达 seek 目标，恢复完整解码
                             let target = pipeline.seek_target_secs();
                             if target > 0.0 {
@@ -245,8 +259,7 @@ pub fn video_decode_loop(
                         }
                         Ok(None) => break,
                         Err(e) => {
-                            tracing::warn!("video receive_frame: {}", e);
-                            break;
+                            return Err(e);
                         }
                     }
                 }
@@ -274,16 +287,15 @@ pub fn video_decode_loop(
     // 屏幕上留的是最后 0.2 秒之前的画面
     if !pipeline.shutdown.load(Ordering::Acquire) {
         let gen = pipeline.seek_generation.load(Ordering::Acquire);
-        if decoder.send_eof().is_ok() {
-            drain_decoder(
-                &pipeline,
-                &video_frame_tx,
-                gen,
-                "video",
-                DRAIN_TIMEOUT,
-                || decoder.receive_frame().map(|opt| opt.map(Arc::new)),
-            );
-        }
+        decoder.send_eof()?;
+        drain_decoder(
+            &pipeline,
+            &video_frame_tx,
+            gen,
+            "video",
+            DRAIN_TIMEOUT,
+            || decoder.receive_frame().map(|opt| opt.map(Arc::new)),
+        );
     }
 
     tracing::info!("video_decode_loop exiting");
@@ -372,17 +384,20 @@ pub fn audio_decode_loop(
             continue;
         }
 
-        let seek_gen = pipeline.seek_generation.load(Ordering::Acquire);
-        if seek_gen != last_seek_gen {
-            last_seek_gen = seek_gen;
+        let seek_gen = sync_seek_generation(&pipeline, &mut last_seek_gen, || {
             decoder.flush();
-            tracing::debug!("audio decoder flushed (seek_gen={})", seek_gen);
-        }
+            tracing::debug!(
+                "audio decoder flushed (seek_gen={})",
+                pipeline.seek_generation.load(Ordering::Acquire)
+            );
+        });
 
         match recv_current(&audio_pkt_rx, seek_gen, RECV_TIMEOUT) {
             Ok(stamped) => {
                 watch.progress();
-                let gen_now = pipeline.seek_generation.load(Ordering::Acquire);
+                let gen_now = sync_seek_generation(&pipeline, &mut last_seek_gen, || {
+                    decoder.flush();
+                });
                 if stamped.generation != gen_now {
                     continue;
                 }
@@ -413,13 +428,13 @@ pub fn audio_decode_loop(
                     continue;
                 }
 
-                if let Err(e) = decoder.submit_packet(&stamped.item) {
-                    tracing::warn!("audio decode submit_packet: {}", e);
-                    continue;
-                }
+                decoder.submit_packet(&stamped.item)?;
                 loop {
                     match decoder.receive_frame() {
                         Ok(Some(frame)) => {
+                            if pipeline.seek_generation.load(Ordering::Acquire) != gen_now {
+                                break;
+                            }
                             frame_count += 1;
                             if frame_count.is_multiple_of(100) {
                                 tracing::info!("audio_decode: decoded {} frames", frame_count);
@@ -445,8 +460,7 @@ pub fn audio_decode_loop(
                         }
                         Ok(None) => break,
                         Err(e) => {
-                            tracing::warn!("audio receive_frame: {}", e);
-                            break;
+                            return Err(e);
                         }
                     }
                 }
@@ -466,16 +480,15 @@ pub fn audio_decode_loop(
         && !matches!(mode, AudioOutputMode::Passthrough(_))
     {
         let gen = pipeline.seek_generation.load(Ordering::Acquire);
-        if decoder.send_eof().is_ok() {
-            drain_decoder(
-                &pipeline,
-                &audio_frame_tx,
-                gen,
-                "audio",
-                DRAIN_TIMEOUT,
-                || decoder.receive_frame().map(|f| f.map(AudioData::Pcm)),
-            );
-        }
+        decoder.send_eof()?;
+        drain_decoder(
+            &pipeline,
+            &audio_frame_tx,
+            gen,
+            "audio",
+            DRAIN_TIMEOUT,
+            || decoder.receive_frame().map(|f| f.map(AudioData::Pcm)),
+        );
     }
 
     tracing::info!("audio_decode_loop exiting");
@@ -488,6 +501,7 @@ mod tests {
     use crate::event::{PipelineEvent, PipelineEventMsg};
     use crossbeam_channel::bounded;
     use dyl_core::contract::ErrorCode;
+    use parking_lot::Mutex;
 
     /// 测试用的短预算：真实预算是 2s，这里只验证判定逻辑本身
     const BUDGET: Duration = Duration::from_millis(20);
@@ -578,6 +592,321 @@ mod tests {
         drop(frame_rx);
         drain_decoder(&pipeline, &frame_tx, 0, "audio", BUDGET, || Ok(Some(1u8)));
         assert!(rx.try_recv().is_err(), "管线拆除时的退出不该报停滞");
+    }
+
+    fn decode_packet(pts: i64) -> Packet {
+        Packet {
+            data: vec![],
+            stream_index: 0,
+            pts: Some(pts),
+            dts: Some(pts),
+            duration: None,
+            time_base: ffmpeg_next::Rational::new(1, 1000),
+            is_key: true,
+        }
+    }
+
+    fn video_frame(pts: Option<i64>) -> VideoFrame {
+        VideoFrame {
+            pts,
+            time_base: ffmpeg_next::Rational::new(1, 1000),
+            width: 2,
+            height: 2,
+            display_width: 2,
+            display_height: 2,
+            orientation: Default::default(),
+            format: dyl_ffmpeg::PixelFormat::Yuv420p,
+            color_space: Default::default(),
+            color_primaries: Default::default(),
+            color_range: Default::default(),
+            color_transfer: Default::default(),
+            planes: vec![],
+            gpu_texture: None,
+        }
+    }
+
+    #[derive(Default)]
+    struct SeekingVideoState {
+        submitted: Vec<Option<i64>>,
+        flushes: usize,
+        skip_calls: Vec<bool>,
+        skip_nonref: bool,
+    }
+
+    struct SeekingVideoDecoder {
+        pipeline: Arc<Pipeline>,
+        state: Arc<Mutex<SeekingVideoState>>,
+    }
+
+    impl VideoDecoder for SeekingVideoDecoder {
+        fn submit_packet(&mut self, packet: &Packet) -> dyl_core::Result<()> {
+            self.state.lock().submitted.push(packet.pts);
+            Ok(())
+        }
+
+        fn receive_frame(&mut self) -> dyl_core::Result<Option<VideoFrame>> {
+            let pts = self.state.lock().submitted.pop();
+            if pts == Some(Some(1000)) {
+                self.pipeline.seek_target_us.store(0, Ordering::Release);
+                self.pipeline.seek_generation.store(2, Ordering::Release);
+            }
+            Ok(pts.map(video_frame))
+        }
+
+        fn send_eof(&mut self) -> dyl_core::Result<()> {
+            Ok(())
+        }
+
+        fn flush(&mut self) {
+            let mut state = self.state.lock();
+            state.submitted.clear();
+            state.flushes += 1;
+            state.skip_nonref = false;
+        }
+
+        fn set_skip_nonref(&mut self, skip: bool) {
+            let mut state = self.state.lock();
+            state.skip_calls.push(skip);
+            state.skip_nonref = skip;
+        }
+    }
+
+    /// seek 恰好发生在 receive_frame 内：旧帧不得交接，新包提交前必须 flush；
+    /// 同时覆盖 exact → keyframe，确保 NonReference discard 被恢复。
+    #[test]
+    fn video_seek_during_receive_flushes_before_the_next_packet() {
+        let (pipeline, _rx) = pipeline_with_events();
+        pipeline.seek_target_us.store(2_000_000, Ordering::Release);
+        pipeline.seek_generation.store(1, Ordering::Release);
+        let state = Arc::new(Mutex::new(SeekingVideoState::default()));
+        let decoder = SeekingVideoDecoder {
+            pipeline: pipeline.clone(),
+            state: state.clone(),
+        };
+        let (pkt_tx, pkt_rx) = bounded(4);
+        pkt_tx.send(Stamped::new(1, decode_packet(1000))).unwrap();
+        pkt_tx.send(Stamped::new(2, decode_packet(3000))).unwrap();
+        drop(pkt_tx);
+        let (frame_tx, frame_rx) = bounded(4);
+
+        video_decode_loop(pipeline, Box::new(decoder), pkt_rx, frame_tx).unwrap();
+
+        let frames: Vec<_> = frame_rx
+            .try_iter()
+            .map(|stamped| (stamped.generation, stamped.item.pts))
+            .collect();
+        assert_eq!(frames, vec![(2, Some(3000))]);
+        let state = state.lock();
+        assert_eq!(state.flushes, 2);
+        assert_eq!(state.skip_calls, vec![true, false]);
+        assert!(!state.skip_nonref);
+    }
+
+    #[derive(Default)]
+    struct SeekingAudioState {
+        submitted: Vec<Option<i64>>,
+        flushes: usize,
+    }
+
+    struct SeekingAudioDecoder {
+        pipeline: Arc<Pipeline>,
+        state: Arc<Mutex<SeekingAudioState>>,
+    }
+
+    impl AudioDecoder for SeekingAudioDecoder {
+        fn submit_packet(&mut self, packet: &Packet) -> dyl_core::Result<()> {
+            self.state.lock().submitted.push(packet.pts);
+            Ok(())
+        }
+
+        fn receive_frame(&mut self) -> dyl_core::Result<Option<AudioFrame>> {
+            let pts = self.state.lock().submitted.pop();
+            if pts == Some(Some(1000)) {
+                self.pipeline.seek_generation.store(2, Ordering::Release);
+            }
+            Ok(pts.map(|pts| AudioFrame {
+                pts,
+                time_base: ffmpeg_next::Rational::new(1, 1000),
+                sample_rate: 1000,
+                channels: 1,
+                channel_layout: dyl_core::ChannelLayout::Unspecified,
+                format: dyl_ffmpeg::SampleFormat::F32,
+                samples: vec![0.0; 100],
+            }))
+        }
+
+        fn send_eof(&mut self) -> dyl_core::Result<()> {
+            Ok(())
+        }
+
+        fn flush(&mut self) {
+            let mut state = self.state.lock();
+            state.submitted.clear();
+            state.flushes += 1;
+        }
+    }
+
+    #[test]
+    fn audio_seek_during_receive_flushes_before_the_next_packet() {
+        let (pipeline, _rx) = pipeline_with_events();
+        pipeline.seek_generation.store(1, Ordering::Release);
+        let state = Arc::new(Mutex::new(SeekingAudioState::default()));
+        let decoder = SeekingAudioDecoder {
+            pipeline: pipeline.clone(),
+            state: state.clone(),
+        };
+        let (pkt_tx, pkt_rx) = bounded(4);
+        pkt_tx.send(Stamped::new(1, decode_packet(1000))).unwrap();
+        pkt_tx.send(Stamped::new(2, decode_packet(3000))).unwrap();
+        drop(pkt_tx);
+        let (frame_tx, frame_rx) = bounded(4);
+
+        audio_decode_loop(
+            pipeline,
+            Box::new(decoder),
+            pkt_rx,
+            frame_tx,
+            AudioOutputMode::Pcm,
+        )
+        .unwrap();
+
+        let frames: Vec<_> = frame_rx
+            .try_iter()
+            .map(|stamped| match stamped.item {
+                AudioData::Pcm(frame) => (stamped.generation, frame.pts),
+                AudioData::Compressed(_) => panic!("PCM mode must not produce compressed audio"),
+            })
+            .collect();
+        assert_eq!(frames, vec![(2, Some(3000))]);
+        assert_eq!(state.lock().flushes, 2);
+    }
+
+    #[derive(Clone, Copy)]
+    enum DecodeFailure {
+        Submit,
+        Receive,
+        Eof,
+    }
+
+    struct FailingVideoDecoder {
+        failure: DecodeFailure,
+        pending: bool,
+    }
+
+    impl VideoDecoder for FailingVideoDecoder {
+        fn submit_packet(&mut self, _packet: &Packet) -> dyl_core::Result<()> {
+            if matches!(self.failure, DecodeFailure::Submit) {
+                return Err(dyl_core::DylError::Decode("scripted submit failure".into()));
+            }
+            self.pending = true;
+            Ok(())
+        }
+
+        fn receive_frame(&mut self) -> dyl_core::Result<Option<VideoFrame>> {
+            if matches!(self.failure, DecodeFailure::Receive) {
+                return Err(dyl_core::DylError::Decode(
+                    "scripted receive failure".into(),
+                ));
+            }
+            self.pending = false;
+            Ok(None)
+        }
+
+        fn send_eof(&mut self) -> dyl_core::Result<()> {
+            if matches!(self.failure, DecodeFailure::Eof) {
+                return Err(dyl_core::DylError::Decode("scripted EOF failure".into()));
+            }
+            Ok(())
+        }
+
+        fn flush(&mut self) {
+            self.pending = false;
+        }
+    }
+
+    #[test]
+    fn video_decode_failures_are_returned() {
+        for failure in [
+            DecodeFailure::Submit,
+            DecodeFailure::Receive,
+            DecodeFailure::Eof,
+        ] {
+            let (pipeline, _rx) = pipeline_with_events();
+            let (pkt_tx, pkt_rx) = bounded(1);
+            if !matches!(failure, DecodeFailure::Eof) {
+                pkt_tx.send(Stamped::new(0, decode_packet(0))).unwrap();
+            }
+            drop(pkt_tx);
+            let (_frame_tx, _frame_rx) = bounded::<Stamped<Arc<VideoFrame>>>(1);
+            let error = video_decode_loop(
+                pipeline,
+                Box::new(FailingVideoDecoder {
+                    failure,
+                    pending: false,
+                }),
+                pkt_rx,
+                _frame_tx,
+            )
+            .expect_err("decode failure must propagate");
+            assert!(matches!(error, dyl_core::DylError::Decode(_)), "{error}");
+        }
+    }
+
+    struct FailingAudioDecoder {
+        failure: DecodeFailure,
+    }
+
+    impl AudioDecoder for FailingAudioDecoder {
+        fn submit_packet(&mut self, _packet: &Packet) -> dyl_core::Result<()> {
+            if matches!(self.failure, DecodeFailure::Submit) {
+                return Err(dyl_core::DylError::Decode("scripted submit failure".into()));
+            }
+            Ok(())
+        }
+
+        fn receive_frame(&mut self) -> dyl_core::Result<Option<AudioFrame>> {
+            if matches!(self.failure, DecodeFailure::Receive) {
+                return Err(dyl_core::DylError::Decode(
+                    "scripted receive failure".into(),
+                ));
+            }
+            Ok(None)
+        }
+
+        fn send_eof(&mut self) -> dyl_core::Result<()> {
+            if matches!(self.failure, DecodeFailure::Eof) {
+                return Err(dyl_core::DylError::Decode("scripted EOF failure".into()));
+            }
+            Ok(())
+        }
+
+        fn flush(&mut self) {}
+    }
+
+    #[test]
+    fn audio_decode_failures_are_returned() {
+        for failure in [
+            DecodeFailure::Submit,
+            DecodeFailure::Receive,
+            DecodeFailure::Eof,
+        ] {
+            let (pipeline, _rx) = pipeline_with_events();
+            let (pkt_tx, pkt_rx) = bounded(1);
+            if !matches!(failure, DecodeFailure::Eof) {
+                pkt_tx.send(Stamped::new(0, decode_packet(0))).unwrap();
+            }
+            drop(pkt_tx);
+            let (_frame_tx, _frame_rx) = bounded::<Stamped<AudioData>>(1);
+            let error = audio_decode_loop(
+                pipeline,
+                Box::new(FailingAudioDecoder { failure }),
+                pkt_rx,
+                _frame_tx,
+                AudioOutputMode::Pcm,
+            )
+            .expect_err("decode failure must propagate");
+            assert!(matches!(error, dyl_core::DylError::Decode(_)), "{error}");
+        }
     }
 
     /// 模拟解码器：每次 submit_packet 后 receive_frame 产出一帧，用于测试节流
