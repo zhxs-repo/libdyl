@@ -16,3 +16,6 @@ ab_glyph = "0.2"
 parking_lot = { workspace = true }
 aho-corasick = { workspace = true }
 regex = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }

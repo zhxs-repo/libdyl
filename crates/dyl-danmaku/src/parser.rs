@@ -255,8 +255,10 @@ impl BilibiliXmlParser {
                     items.len() + 1
                 )));
             }
+            // 秒是浮点数（XML 里写作 "514.838"），直接截断会把 514837.9999 变成
+            // 514837，凭空少 1 ms；四舍五入才是“这条弹幕本来的时间”。
             let item = DanmakuItem {
-                time_ms: time_ms as u64,
+                time_ms: time_ms.round() as u64,
                 mode: DanmakuMode::from_bilibili_mode(mode_num),
                 font_size: size,
                 color,
@@ -302,7 +304,8 @@ impl BilibiliXmlParser {
                 let time_ms = time_secs * 1000.0;
                 let time_ms = if time_ms.is_finite() && (0.0..MAX_TIME_MS as f64).contains(&time_ms)
                 {
-                    time_ms as u64
+                    // 同严格路径：浮点秒转毫秒要四舍五入，否则 514.838 会丢 1 ms
+                    time_ms.round() as u64
                 } else {
                     0
                 };
@@ -569,6 +572,18 @@ pub fn parse_danmaku_file(path: &str) -> dyl_core::Result<Vec<DanmakuItem>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 浮点秒转毫秒必须四舍五入：`514.838 * 1000.0` 在 f64 里是
+    /// `514837.99999999994`，截断会凭空少 1 ms。属性测试
+    /// （tests/proptest_parser.rs）就是靠这条性质发现它的。
+    #[test]
+    fn xml_time_rounds_to_nearest_millisecond() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<i><d p="514.838,1,25,16777215,0,0,0,0">t</d></i>"#;
+        let items = parse_danmaku(xml.as_bytes(), "xml").expect("合法 XML");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].time_ms, 514_838);
+    }
 
     #[test]
     fn test_bilibili_xml_parser() {

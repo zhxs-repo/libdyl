@@ -56,6 +56,8 @@ egui = { version = "~0.35", default-features = false, features = ["default_fonts
 egui-wgpu = { version = "~0.35", default-features = false }
 egui-winit = { version = "~0.35", default-features = false, features = ["clipboard", "links"] }
 pollster = "0.4"
+# 属性测试：字幕/弹幕解析器接受不可信输入，见 tests/proptest_*.rs
+proptest = "1"
 thiserror = "1"
 aho-corasick = "1.1"
 regex = "1"
