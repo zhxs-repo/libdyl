@@ -50,6 +50,27 @@ impl SubtitlePacketMode {
     }
 }
 
+/// 同类告警的节流器：首次立即放行，之后每 `nth` 次一条。
+///
+/// 损坏的字幕轨可能每个包都失败，逐包上报会把 `warning` 事件通道刷爆，客户端
+/// 反而看不到别的问题；但完全静默又让“字幕一直不显示”无从排查。折中为
+/// 「第一条 + 每 nth 条」，调试日志仍然全量。
+struct WarningThrottle {
+    seen: u64,
+    nth: u64,
+}
+
+impl WarningThrottle {
+    const fn new(nth: u64) -> Self {
+        Self { seen: 0, nth }
+    }
+
+    fn should_emit(&mut self) -> bool {
+        self.seen += 1;
+        self.seen == 1 || self.seen.is_multiple_of(self.nth)
+    }
+}
+
 /// 字幕解码线程 — 读取 subtitle packets，解析事件，送入 SubtitleEngine
 #[allow(clippy::too_many_arguments)]
 pub fn subtitle_decode_loop(
@@ -65,6 +86,23 @@ pub fn subtitle_decode_loop(
         codec,
         mode
     );
+
+    // 有字幕轨、但本内核解析不了它的编码：这跟“这部片没有字幕”是两回事，
+    // 客户端需要知道字幕为什么一直不出现。没有字幕轨（codec=None）才会静默。
+    if mode == SubtitlePacketMode::Unsupported {
+        if let Some(codec) = codec {
+            let message = format!(
+                "embedded subtitle codec `{}` is not supported; the track is ignored",
+                codec.label()
+            );
+            tracing::warn!("{}", message);
+            pipeline.emit(crate::event::PipelineEvent::Warning {
+                code: "subtitle_codec".into(),
+                message,
+            });
+        }
+    }
+    let mut decode_warn = WarningThrottle::new(100);
 
     let mut prev: Option<AssEvent> = None;
     let mut last_seek_gen: u64 = pipeline.seek_generation.load(Ordering::Acquire);
@@ -105,6 +143,8 @@ pub fn subtitle_decode_loop(
                     stamped.item,
                     bitmap_decoder.as_deref_mut(),
                     &subtitle_engine,
+                    &pipeline,
+                    &mut decode_warn,
                 ),
                 _ => on_packet(stamped.item, mode, &mut prev, &mut buffered, &mut pushed),
             },
@@ -129,6 +169,26 @@ pub fn subtitle_decode_loop(
     }
     flush_buffered(&subtitle_engine, &mut buffered);
 
+    // 文本字幕轨走完整条流却一条事件都没产出：轨是空的，或者每个包都解析失败。
+    // 这正是“字幕从不出现”最难排查的形态，报一次。正常停播（shutdown）不算。
+    // 位图轨的产出记为引擎里的 cue，不走 `pushed`，不适用这条判断。
+    let text_mode = matches!(
+        mode,
+        SubtitlePacketMode::AssDialogue | SubtitlePacketMode::PlainText
+    );
+    if text_mode
+        && codec.is_some()
+        && pushed.is_empty()
+        && !pipeline.shutdown.load(Ordering::Acquire)
+    {
+        let message = String::from("subtitle track produced no events");
+        tracing::warn!("{}", message);
+        pipeline.emit(crate::event::PipelineEvent::Warning {
+            code: "subtitle_empty".into(),
+            message,
+        });
+    }
+
     tracing::info!("subtitle_decode_loop exiting");
     Ok(())
 }
@@ -142,6 +202,8 @@ fn on_bitmap_packet(
     pkt: Packet,
     decoder: Option<&mut (dyn BitmapSubtitleDecoder + '_)>,
     engine: &Arc<Mutex<SubtitleEngine>>,
+    pipeline: &crate::pipeline::Pipeline,
+    warn: &mut WarningThrottle,
 ) {
     let Some(decoder) = decoder else {
         return;
@@ -182,7 +244,20 @@ fn on_bitmap_packet(
             engine.lock().append_bitmap_cues(cues);
         }
         Ok(None) => {}
-        Err(e) => tracing::warn!("bitmap subtitle decode failed at {base:.3}s: {e}"),
+        Err(e) => {
+            // 坏轨可能每个 display set 都失败，全量上报会刷爆事件通道；
+            // 首次立即上报，之后每 100 次一条。
+            let message = format!("bitmap subtitle decode failed at {base:.3}s: {e}");
+            if warn.should_emit() {
+                tracing::warn!("{}", message);
+                pipeline.emit(crate::event::PipelineEvent::Warning {
+                    code: "subtitle_decode".into(),
+                    message,
+                });
+            } else {
+                tracing::debug!("{}", message);
+            }
+        }
     }
 }
 
@@ -327,6 +402,19 @@ fn extract_text_from_subtitle_packet(pkt: &Packet) -> Option<String> {
 mod tests {
     use super::*;
     use dyl_subtitle::SubtitleConfig;
+
+    /// 节流器：第一条必发，其后每 nth 条一条 —— 坏轨不会刷爆事件通道，
+    /// 也不会因为“太吵”而被完全静音。
+    #[test]
+    fn warning_throttle_emits_first_then_every_nth() {
+        let mut throttle = WarningThrottle::new(100);
+        assert!(throttle.should_emit(), "首条必须放行");
+        for i in 2..100 {
+            assert!(!throttle.should_emit(), "第 {i} 条不该上报");
+        }
+        assert!(throttle.should_emit(), "第 100 条应放行");
+        assert!(!throttle.should_emit(), "第 101 条又该安静");
+    }
 
     /// 构造测试用字幕包（时间基 1/1000，pts/duration 单位为毫秒）
     fn sub_packet(pts: Option<i64>, duration: Option<i64>, data: Vec<u8>) -> Packet {

@@ -759,10 +759,18 @@ impl Pipeline {
                 }
                 None => {
                     if let Some(codec) = info.audio_codec_id.and_then(|c| c.passthrough_codec()) {
-                        tracing::warn!(
-                            "{} passthrough unsupported on this device; falling back to PCM",
+                        // 设备不接受 IEC 61937 时不静默降级：客户端看到 mode=pcm
+                        // 却不知道原因，只能猜是内核没做直通。这条告警与 init 失败
+                        // 那条对称，错误码也用同一个。
+                        let message = format!(
+                            "{} passthrough is not accepted by the audio device; falling back to PCM",
                             codec.as_str()
                         );
+                        tracing::warn!("{}", message);
+                        self.emit(crate::event::PipelineEvent::Warning {
+                            code: "audio_passthrough".into(),
+                            message,
+                        });
                     }
                     let out = create_default_output();
                     let format = dyl_core::AudioFormat::new(
