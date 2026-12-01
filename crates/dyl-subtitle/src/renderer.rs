@@ -41,6 +41,28 @@ const TEXTURE_CACHE_CAPACITY: usize = 192;
 /// 覆盖前后几次切换，又能保证长片不会把整部电影的字幕位图都留在显存里。
 const BITMAP_TEXTURE_CAPACITY: usize = 8;
 
+/// 文本纹理缓存字节预算（64 MiB）。
+///
+/// 只按张数收不住内存：一条夹到设备上限 2048 的长台词是 `2048×2048×4 = 16 MiB`，
+/// 192 张就是 3 GiB。字节与张数两个上限任一超出都淘汰，长片连续换字幕时才不会
+/// 一路涨到 OOM。
+const TEXTURE_CACHE_BYTES: u64 = 64 << 20;
+
+/// 位图字幕纹理缓存字节预算（64 MiB）。
+///
+/// 一张 4K 全屏 PGS rect 是 `3840×2160×4 ≈ 32 MiB`，预算至少得装得下它，
+/// 否则每来一条新 display set 都会立刻把自己淘汰掉（缓存永远只有 1 张）。
+/// 64 MiB 约等于两张 4K 或十六张 1080p，足够覆盖前后几次切换。
+const BITMAP_TEXTURE_BYTES: u64 = 64 << 20;
+
+/// RGBA8 纹理的字节数。
+///
+/// 缓存里全是 `Rgba8Unorm`，`bytes_per_row` 就是 `width * 4`，因此没有行对齐
+/// 带来的额外开销。
+const fn texture_bytes(width: u32, height: u32) -> u64 {
+    width as u64 * height as u64 * 4
+}
+
 /// 字幕状态 — 由外部线程写入，渲染线程读取
 pub struct SubtitleState {
     /// 字幕事件列表（纯文本视图，SRT/内嵌字幕及诊断用）
@@ -106,6 +128,8 @@ struct CachedTexture {
     texture: wgpu::Texture,
     width: u32,
     height: u32,
+    /// 该纹理占用的显存字节数（RGBA8 紧凑排布），用于缓存字节预算
+    bytes: u64,
 }
 
 /// 一次光栅化的输入：一段文本连同它自己的样式
@@ -1235,14 +1259,28 @@ impl SubtitleEngine {
                 texture,
                 width: cue.width,
                 height: cue.height,
+                bytes: texture_bytes(cue.width, cue.height),
             });
             inserted = true;
         }
         if inserted {
             self.bitmap_order.push_back(key);
-            while self.bitmap_order.len() > BITMAP_TEXTURE_CAPACITY {
-                if let Some(old) = self.bitmap_order.pop_front() {
-                    self.bitmap_cache.remove(&old);
+            let mut cached_bytes: u64 = self.bitmap_cache.values().map(|t| t.bytes).sum();
+            while self.bitmap_order.len() > BITMAP_TEXTURE_CAPACITY
+                || cached_bytes > BITMAP_TEXTURE_BYTES
+            {
+                match self.bitmap_order.pop_front() {
+                    // 刚插入的这条就是本帧要画的内容，绝对不能为了凑预算把自己淘汰
+                    Some(old) if old == key => {
+                        self.bitmap_order.push_back(key);
+                        break;
+                    }
+                    Some(old) => {
+                        if let Some(dropped) = self.bitmap_cache.remove(&old) {
+                            cached_bytes = cached_bytes.saturating_sub(dropped.bytes);
+                        }
+                    }
+                    None => break,
                 }
             }
         }
@@ -1681,12 +1719,15 @@ impl Overlay for SubtitleEngine {
                     );
                     // 只登记插入顺序，淘汰统一放在本帧 item 处理完之后
                     self.texture_order.push_back(hash);
+                    let width = w.clamp(1, max_dim);
+                    let height = h.clamp(1, max_dim);
                     self.texture_cache.insert(
                         hash,
                         CachedTexture {
                             texture,
                             width: w,
                             height: h,
+                            bytes: texture_bytes(width, height),
                         },
                     );
                 }
@@ -1695,7 +1736,7 @@ impl Overlay for SubtitleEngine {
             prepared.push((hash, mult));
         }
 
-        // 本帧在用的条目刷到顺序末尾，再从头部淘汰直到回到容量上限。
+        // 本帧在用的条目刷到顺序末尾，再从头部淘汰直到回到容量/字节上限。
         // 旧实现只在"新建纹理且 len > 256"时整表 retain：拖窗口期间每帧都要为每个
         // 活跃条目新建纹理，缓存表持续churn，而上限本身其实靠得住 —— 换成真正的
         // 容量裁剪后，既不再整表清空，也不会让长期播放的会话无限增长。
@@ -1707,13 +1748,19 @@ impl Overlay for SubtitleEngine {
                 self.texture_order.push_back(k);
             }
         }
-        while self.texture_order.len() > TEXTURE_CACHE_CAPACITY {
+        let mut cached_bytes: u64 = self.texture_cache.values().map(|t| t.bytes).sum();
+        while self.texture_order.len() > TEXTURE_CACHE_CAPACITY
+            || cached_bytes > TEXTURE_CACHE_BYTES
+        {
             match self.texture_order.pop_front() {
                 Some(k) if !used_hashes.contains(&k) => {
-                    self.texture_cache.remove(&k);
+                    if let Some(dropped) = self.texture_cache.remove(&k) {
+                        cached_bytes = cached_bytes.saturating_sub(dropped.bytes);
+                    }
                 }
                 Some(k) => {
-                    // 本帧还在用，不能丢；挪到末尾等下一帧再淘汰
+                    // 本帧还在用，不能丢；挪到末尾等下一帧再淘汰。
+                    // 若整帧都在用（例如满屏大字幕），这一帧允许短暂超预算。
                     self.texture_order.push_back(k);
                     break;
                 }
@@ -2780,6 +2827,32 @@ Dialogue: 0,0:00:01.00,0:00:05.00,Default,,0,0,0,,{dialogue_text}
             SubtitleEngine::item_hash(&plain_item, 1.0),
             SubtitleEngine::item_hash(&styled_item, 1.0),
             "同一文本换了行样式，缓存 key 必须变"
+        );
+    }
+
+    /// 字节预算必须装得下「单条最大纹理」，否则每次插入都会立刻触发淘汰，
+    /// 缓存退化成每帧重新光栅化。
+    ///
+    /// 文本侧的上限是 `max_texture_dimension_2d` 夹出来的 2048²（downlevel 设备
+    /// 的常见值）；位图侧的上限是一张 4K 全屏 PGS rect。
+    #[test]
+    fn texture_byte_budget_covers_one_max_texture() {
+        assert_eq!(texture_bytes(1, 1), 4);
+        assert_eq!(texture_bytes(1920, 1080), 1920 * 1080 * 4);
+
+        let max_text = texture_bytes(2048, 2048);
+        assert_eq!(max_text, 16 * 1024 * 1024);
+        assert!(
+            TEXTURE_CACHE_BYTES >= max_text,
+            "文本纹理预算 {} 装不下单条 {max_text} 字节",
+            TEXTURE_CACHE_BYTES
+        );
+
+        let max_bitmap = texture_bytes(3840, 2160);
+        assert!(
+            BITMAP_TEXTURE_BYTES >= max_bitmap,
+            "位图预算 {} 装不下一张 4K rect {max_bitmap} 字节",
+            BITMAP_TEXTURE_BYTES
         );
     }
 

@@ -16,4 +16,5 @@ parking_lot = { workspace = true }
 fontdb = "0.24.0"
 
 [dev-dependencies]
+proptest = { workspace = true }
 pollster = { workspace = true }
